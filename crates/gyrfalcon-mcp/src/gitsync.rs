@@ -175,8 +175,16 @@ fn в_выгрузке(выгрузка: &Path, спека: &str, файл: &str
 
 /// Состояние синхронизации одного проекта — своё у каждого, как сторож.
 pub struct ГитСинк {
+    /// Путь индекса — чтобы ПЕРЕЧИТАТЬ корень, если он оказался пуст.
+    db: PathBuf,
     /// Каталог выгрузки из `index_meta.source_path`.
-    корень: PathBuf,
+    ///
+    /// Изменяемый (под замком), а не заданный навсегда: проект могли открыть,
+    /// пока большой индекс ещё КОПИРОВАЛСЯ в каталог проектов, — тогда
+    /// `source_path` в нём ещё не было, и корень встал пустым. Ждать этого
+    /// состояния до рестарта сервера значило бы навсегда потерять
+    /// синхронизацию проекта из-за минуты копирования.
+    корень: Mutex<PathBuf>,
     /// Интервал синхронизации; `None` — выключена (флага не было).
     интервал: Option<Duration>,
     /// Идёт ли сейчас такт: второй поверх первого не нужен.
@@ -190,9 +198,10 @@ pub struct ГитСинк {
 }
 
 impl ГитСинк {
-    pub fn новый(корень: &Path, интервал: Option<Duration>) -> Self {
+    pub fn новый(db: &Path, корень: &Path, интервал: Option<Duration>) -> Self {
         Self {
-            корень: корень.to_path_buf(),
+            db: db.to_path_buf(),
+            корень: Mutex::new(корень.to_path_buf()),
             интервал,
             занято: AtomicBool::new(false),
             последняя_попытка: AtomicU64::new(0),
@@ -206,8 +215,31 @@ impl ГитСинк {
     }
 
     /// Каталог выгрузки — для полной пересборки.
-    pub fn корень(&self) -> &Path {
-        &self.корень
+    pub fn корень(&self) -> PathBuf {
+        self.корень.lock().unwrap().clone()
+    }
+
+    /// Перечитать корень выгрузки из индекса — самоисцеление после гонки.
+    ///
+    /// Возвращается УТОЧНЁННЫЙ корень: если записанный пуст или его нет
+    /// вовсе, а индекс уже помнит `source_path` — берётся оттуда. Выходит
+    /// дорого (открыть индекс) только на пути отказа, когда дешёвое чтение
+    /// `.git/HEAD` уже сказало «не репозиторий».
+    fn перечитать_корень(&self) -> PathBuf {
+        let текущий = self.корень.lock().unwrap().clone();
+        if gyrfalcon_index::git::head(&текущий).is_some() {
+            return текущий;
+        }
+        if let Ok(info) = gyrfalcon_index::build::info(&self.db) {
+            if !info.source_path.is_empty() {
+                let уточнён = PathBuf::from(&info.source_path);
+                if gyrfalcon_index::git::head(&уточнён).is_some() {
+                    *self.корень.lock().unwrap() = уточнён.clone();
+                    return уточнён;
+                }
+            }
+        }
+        текущий
     }
 
     /// Попытаться занять такт; `false` — уже идёт.
@@ -237,13 +269,16 @@ impl ГитСинк {
     /// словами (уже с префиксом «ПРОПУЩЕНО»/«ОШИБКА»): она попадает в статус
     /// как есть. И сбой, и пропуск оставляют репозиторий нетронутым.
     pub fn тянуть(&self) -> Result<Vec<PathBuf>, String> {
-        // Дешёвая проверка чтением .git/HEAD вверх по предкам — без неё
-        // каждый такт платил бы порождением процесса за ответ «не репозиторий».
-        if gyrfalcon_index::git::head(&self.корень).is_none() {
+        // Корень может опустеть гонкой открытия (см. `перечитать_корень`) —
+        // поэтому сначала уточняется, и только потом дешёвая проверка
+        // чтением .git/HEAD вверх по предкам: без неё каждый такт платил бы
+        // порождением процесса за ответ «не репозиторий».
+        let корень = self.перечитать_корень();
+        if gyrfalcon_index::git::head(&корень).is_none() {
             self.записать("ПРОПУЩЕНО: исходники не в git".into());
             return Err("ПРОПУЩЕНО: исходники не в git".into());
         }
-        let верх = match git(&self.корень, &["rev-parse", "--show-toplevel"]) {
+        let верх = match git(&корень, &["rev-parse", "--show-toplevel"]) {
             Ok(в) => {
                 let в = в.trim();
                 if в.is_empty() {
@@ -258,7 +293,7 @@ impl ГитСинк {
                 return Err(format!("ОШИБКА git: {e}"));
             }
         };
-        let спека = спека(&верх, &self.корень);
+        let спека = спека(&верх, &корень);
 
         let статус = match git(
             &верх,
@@ -284,13 +319,13 @@ impl ГитСинк {
             return Err(причина);
         }
 
-        let было = gyrfalcon_index::git::head(&self.корень);
+        let было = gyrfalcon_index::git::head(&корень);
         if let Err(e) = git(&верх, &["pull", "--ff-only"]) {
             self.записать(format!("ОШИБКА pull: {e}"));
             return Err(format!("ОШИБКА pull: {e}"));
         }
         self.последняя_попытка.store(Self::сейчас(), Ordering::Release);
-        let стало = gyrfalcon_index::git::head(&self.корень);
+        let стало = gyrfalcon_index::git::head(&корень);
         if стало == было {
             return Ok(vec![]);
         }
@@ -303,7 +338,7 @@ impl ГитСинк {
             .lines()
             .map(|l| l.trim())
             .filter(|l| !l.is_empty())
-            .map(|ф| в_выгрузке(&self.корень, &спека, ф))
+            .map(|ф| в_выгрузке(&корень, &спека, ф))
             .collect())
     }
 
@@ -457,7 +492,9 @@ mod tests {
 
     fn синк(клон: &Path) -> ГитСинк {
         // Выгрузка — ВНУТРИ репозитория (клон/src): обычный случай 1С.
-        ГитСинк::новый(&клон.join("src"), Some(Duration::from_secs(60)))
+        // Индекса нет (db-путь фиктивный) — перечитывание корня не сработает
+        // и не должно: корень здоров с самого начала.
+        ГитСинк::новый(&клон.join("нет.db"), &клон.join("src"), Some(Duration::from_secs(60)))
     }
 
     #[test]
@@ -511,7 +548,7 @@ mod tests {
         let д = std::env::temp_dir().join("gyrfalcon-gitsync-невgit");
         let _ = std::fs::remove_dir_all(&д);
         std::fs::create_dir_all(&д).unwrap();
-        let синхр = ГитСинк::новый(&д, Some(Duration::from_secs(60)));
+        let синхр = ГитСинк::новый(&д.join("нет.db"), &д, Some(Duration::from_secs(60)));
         let err = синхр.тянуть().expect_err("не репозиторий");
         assert!(err.contains("не в git"), "{err}");
         let _ = std::fs::remove_dir_all(&д);
@@ -519,7 +556,7 @@ mod tests {
 
     #[test]
     fn выключенная_синхронизация_называет_себя() {
-        let синхр = ГитСинк::новый(Path::new("."), None);
+        let синхр = ГитСинк::новый(Path::new("нет.db"), Path::new("."), None);
         let st = синхр.состояние();
         assert_eq!(st["git_sync"], "выключена");
         assert!(st["note"].as_str().unwrap().contains("--git-sync"));
