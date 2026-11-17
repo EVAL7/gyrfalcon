@@ -21,6 +21,19 @@
 //!   соединений, вызов берёт своё и возвращает;
 //! - **индекс не читается, пока пишется** — у проекта `RwLock`: вызовы
 //!   инструментов держат его на чтение, досборка и удаление — на запись.
+//!
+//! # Полная пересборка под работающим сервером (MCP-07 п. 11)
+//!
+//! `gyrfalcon build … --out <живой>.db` ставит рядом метку пересборки и в
+//! конце подменяет файл ([`gyrfalcon_index::rebuild`]). Сервер со своей
+//! стороны делает три вещи:
+//!
+//! - **отпускает файл**: фоновый опрос раз в [`ОПРОС`] видит живую метку у
+//!   открытого проекта и закрывает его соединения — иначе на Windows подмена
+//!   невозможна, а вызова, после которого их можно закрыть, может не быть;
+//! - **не отдаёт индекс**, пока метка жива, — отказ с причиной и ожиданием;
+//! - **замечает подмену** по отпечатку файла (размер, время изменения) и
+//!   открывает проект заново: пул, сторож свежести, автодосборка — новые.
 
 use crate::proto::{self, ErrorCode, Request};
 use crate::tools::{self, Profile};
@@ -30,8 +43,25 @@ use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, PoisonError, RwLock};
+use std::time::{Duration, SystemTime};
+
+/// Как часто сервер смотрит на метки пересборки открытых проектов.
+///
+/// Цена — по одному чтению маленького файла на открытый проект; выигрыш —
+/// сборка, которая ждёт подмены не дольше этого интервала плюс идущие вызовы.
+pub const ОПРОС: Duration = Duration::from_millis(500);
+
+/// Отпечаток файла индекса: размер и время изменения.
+///
+/// Не `built_at`: его пришлось бы читать запросом на каждый вызов, а размер
+/// и время — один `stat`. Подменённый целиком индекс меняет оба.
+type Отпечаток = (u64, SystemTime);
+
+fn отпечаток(путь: &std::path::Path) -> Option<Отпечаток> {
+    let m = std::fs::metadata(путь).ok()?;
+    Some((m.len(), m.modified().ok()?))
+}
 
 /// Сервер. Клонируется дёшево: клон делит состояние с оригиналом.
 ///
@@ -54,13 +84,21 @@ struct Внутренность {
     /// проекта целиком (см. [`Server::удалить_проект`]). Сама работа с индексом
     /// идёт под замком ПРОЕКТА, иначе вызов по одной конфигурации ждал бы
     /// вызова по другой.
-    проекты: Mutex<HashMap<String, Arc<Проект>>>,
+    ///
+    /// В `Arc` ради опроса меток пересборки: фоновый поток держит на карту
+    /// слабую ссылку и уходит вместе с сервером.
+    проекты: Arc<Mutex<HashMap<String, Arc<Проект>>>>,
     /// Включена ли автодосборка (флаг `--auto-update`).
     авто: bool,
     /// Интервал автосинхронизации git (флаг `--git-sync` / env); `None` — выключена.
     гит_интервал: Option<Duration>,
     /// Словарь векторов для автоматической полной пересборки (`--dict`).
     словарь: Option<PathBuf>,
+    /// Опрос меток пересборки запускается при первом открытом проекте.
+    опрос: Once,
+    /// Пересборка по вызову (`rebuild_index`, флаг `--allow-rebuild`).
+    /// `None` — инструмента у сервера нет вовсе.
+    сборки: Option<crate::rebuild_job::Сборки>,
 }
 
 /// Всё, что сервер держит про один открытый проект.
@@ -104,6 +142,17 @@ struct Проект {
     /// Проект удалён `delete_project`. Вызов, успевший взять проект до
     /// удаления, получает отказ, а не открывает удалённый файл заново.
     удалён: AtomicBool,
+    /// Отпечаток файла, по которому открыт проект. Сменился не нашей
+    /// досборкой — файл подменён, проект открывается заново.
+    отпечаток: Mutex<Option<Отпечаток>>,
+}
+
+impl Проект {
+    /// Закрыть свободные соединения, дождавшись идущих вызовов.
+    fn отпустить(&self) {
+        let _запись = self.замок.write().unwrap_or_else(PoisonError::into_inner);
+        взять_замок(&self.свободные).clear();
+    }
 }
 
 /// Замок, переживающий панику в другом потоке.
@@ -149,10 +198,12 @@ impl Server {
             в: Arc::new(Внутренность {
                 источник,
                 profile,
-                проекты: Mutex::new(HashMap::new()),
+                проекты: Arc::new(Mutex::new(HashMap::new())),
                 авто: false,
                 гит_интервал: None,
                 словарь: None,
+                опрос: Once::new(),
+                сборки: None,
             }),
         }
     }
@@ -162,6 +213,93 @@ impl Server {
         let в = Arc::get_mut(&mut self.в).expect("настройка после клона сервера");
         f(в);
         self
+    }
+
+    /// Разрешить пересборку по вызову: `rebuild_index` появляется в
+    /// `tools/list` профиля `all` и запускает `<бинарь> build`.
+    pub fn с_пересборкой(self, бинарь: Option<PathBuf>) -> Self {
+        self.настроить(|в| в.сборки = бинарь.map(crate::rebuild_job::Сборки::new))
+    }
+
+    /// Виден ли `rebuild_index`: флаг сервера и профиль `all` — это пишущая
+    /// операция, как `delete_project`.
+    fn пересборка_разрешена(&self, profile: Profile) -> bool {
+        self.в.сборки.is_some() && profile == Profile::All
+    }
+
+    /// `rebuild_index`: запуск или отмена полной пересборки проекта.
+    fn пересобрать(&self, profile: Profile, args: &Value) -> Result<Value, String> {
+        let сборки = match &self.в.сборки {
+            Some(сб) if self.пересборка_разрешена(profile) => сб,
+            _ => {
+                return Err("инструмент 'rebuild_index' выключен: он доступен серверу, \
+                     запущенному с --allow-rebuild, в профиле all — см. tools/list"
+                    .into())
+            }
+        };
+        let имя = args
+            .get("project")
+            .and_then(Value::as_str)
+            .ok_or("нужен параметр project: пересобирать без имени нечего")?;
+        if имя == "*" {
+            return Err(
+                "пересборка — по одному проекту: все разом заняли бы машину \
+                 на десятки минут"
+                    .into(),
+            );
+        }
+        let путь = self.в.источник.путь(Some(имя)).map_err(|e| e.to_string())?;
+        // Модели передают булево и строкой. Прочитать "true" как «не отмена»
+        // значило бы запустить сборку на минуты вместо остановки.
+        let отмена = match args.get("cancel") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(Value::String(s)) if s.eq_ignore_ascii_case("true") => true,
+            Some(Value::String(s)) if s.eq_ignore_ascii_case("false") => false,
+            Some(другое) => {
+                return Err(format!(
+                    "cancel: ожидается true или false, пришло {другое} — ничего не запущено"
+                ))
+            }
+        };
+        let mut ответ = if отмена {
+            сборки.отменить(&путь)?
+        } else {
+            сборки.запустить(&путь)?
+        };
+        ответ["project"] = json!(имя);
+        Ok(ответ)
+    }
+
+    /// Запустить опрос меток пересборки (один раз на сервер).
+    ///
+    /// Поток держит слабую ссылку на карту проектов и уходит, когда сервер
+    /// уничтожен. Замок карты берётся только на снимок списка: отпускание
+    /// файла ждёт идущих вызовов, и держать в это время карту значило бы не
+    /// давать открывать другие проекты.
+    fn запустить_опрос(&self) {
+        self.в.опрос.call_once(|| {
+            let карта = Arc::downgrade(&self.в.проекты);
+            let _ = std::thread::Builder::new()
+                .name("gyrfalcon-rebuild-watch".into())
+                .spawn(move || loop {
+                    std::thread::sleep(ОПРОС);
+                    let Some(карта) = карта.upgrade() else {
+                        return;
+                    };
+                    let открытые: Vec<Arc<Проект>> =
+                        взять_замок(&карта).values().cloned().collect();
+                    drop(карта);
+                    for п in открытые {
+                        // Каждый раз, пока метка жива, а не однажды: вызов,
+                        // начатый до метки, мог вернуть соединение в пул уже
+                        // после того, как пул очистили.
+                        if gyrfalcon_index::rebuild::живая(&п.путь).is_some() {
+                            п.отпустить();
+                        }
+                    }
+                });
+        });
     }
 
     /// Включить автодосборку индекса по изменившимся `.bsl`.
@@ -194,7 +332,28 @@ impl Server {
         let ключ = путь.to_string_lossy().to_string();
         let mut проекты = взять_замок(&self.в.проекты);
         if let Some(п) = проекты.get(&ключ) {
-            return Ok(Arc::clone(п));
+            let теперь = отпечаток(&путь);
+            let был = *взять_замок(&п.отпечаток);
+            // Файла нет или отпечаток не снять — ответит сам вызов, отказом
+            // открыть соединение; переоткрывать здесь нечего.
+            if теперь.is_none() || был.is_none() || теперь == был {
+                return Ok(Arc::clone(п));
+            }
+            // Файл подменён снаружи (полная пересборка, `gyrfalcon update`):
+            // старые соединения, сторож и кэш векторов — про прежний индекс.
+            // Идущие вызовы старого проекта доработают на своих соединениях.
+            tracing::info!(
+                "индекс {} подменён — проект открывается заново",
+                путь.display()
+            );
+            проекты.remove(&ключ);
+            gyrfalcon_index::semantic::cache::forget(&путь);
+        }
+        // Во время полной пересборки старый индекс и не открывается: открытое
+        // соединение помешало бы подмене. У уже открытого проекта то же
+        // проверяет `вызвать` под замком — здесь повтор был бы лишним чтением.
+        if let Some(м) = gyrfalcon_index::rebuild::живая(&путь) {
+            return Err(gyrfalcon_index::rebuild::отказ(&путь, &м));
         }
         let c = открыть_соединение(&путь)?;
         let корень = gyrfalcon_index::build::info(&путь)
@@ -213,9 +372,12 @@ impl Server {
             свободные: Mutex::new(vec![c]),
             последняя_проверка: Mutex::new(None),
             удалён: AtomicBool::new(false),
+            отпечаток: Mutex::new(отпечаток(&путь)),
             путь,
         });
         проекты.insert(ключ, Arc::clone(&п));
+        drop(проекты);
+        self.запустить_опрос();
         Ok(п)
     }
 
@@ -250,7 +412,11 @@ impl Server {
             }
             "ping" => Some(proto::ok(id, json!({}))),
             "tools/list" => {
-                let список: Vec<Value> = tools::list(self.в.profile)
+                let mut инструменты = tools::list(self.в.profile);
+                if self.пересборка_разрешена(self.в.profile) {
+                    инструменты.extend(tools::MAINTENANCE_TOOLS.iter());
+                }
+                let список: Vec<Value> = инструменты
                     .iter()
                     .map(|t| {
                         json!({
@@ -287,6 +453,20 @@ impl Server {
                 // индекс: ему проект не нужен и открывать ничего не надо.
                 if имя == "delete_project" {
                     let итог = self.удалить_проект(&args);
+                    return Some(match итог {
+                        Ok(v) => proto::ok(
+                            id,
+                            proto::tool_result(
+                                serde_json::to_string(&v).unwrap_or_else(|e| e.to_string()),
+                                false,
+                            ),
+                        ),
+                        Err(e) => proto::ok(id, proto::tool_result(e, true)),
+                    });
+                }
+
+                if имя == "rebuild_index" {
+                    let итог = self.пересобрать(profile, &args);
                     return Some(match итог {
                         Ok(v) => proto::ok(
                             id,
@@ -390,19 +570,35 @@ impl Server {
     /// копии значило бы разойтись в самый нужный момент — одна правила бы
     /// соединения, другая нет.
     ///
-    /// Возвращает `Ok` только когда инкремент прошёл.
+    /// Возвращает `Ok(true)` только когда инкремент прошёл; `Ok(false)` —
+    /// отложен (идёт пересборка или файл подменён), очередь остаётся сторожу.
     fn применить_инкремент(
         &self,
         п: &Проект,
         файлы: &[PathBuf],
-    ) -> Result<(), crate::autoupdate::Отказ> {
+    ) -> Result<bool, crate::autoupdate::Отказ> {
         // Закрыть читающие соединения на время записи (см. `догнать`).
         let _запись = п.замок.write().unwrap_or_else(PoisonError::into_inner);
         if п.удалён.load(Ordering::Acquire) {
             return Err(crate::autoupdate::Отказ::Сбой("проект удалён".into()));
         }
+        // Идёт полная пересборка: писать в индекс, который вот-вот подменят,
+        // незачем, а открытое пишущее соединение помешало бы подмене.
+        if gyrfalcon_index::rebuild::живая(&п.путь).is_some() {
+            return Ok(false);
+        }
+        // Файл уже подменён, а этот проект — прежний (вызов взял его до
+        // переоткрытия): его замок не защищает читателей нового проекта, и
+        // писать отсюда в новый файл нельзя. Догонит новый проект.
+        let был = *взять_замок(&п.отпечаток);
+        if был.is_some() && отпечаток(&п.путь) != был {
+            return Ok(false);
+        }
         взять_замок(&п.свободные).clear();
         let итог = п.досборка.догнать(файлы);
+        // Своя запись — не подмена: отпечаток сдвигается вместе с ней, иначе
+        // следующий вызов принял бы досборку за чужую пересборку.
+        *взять_замок(&п.отпечаток) = отпечаток(&п.путь);
         // Векторы в памяти после записи в индекс — уже не правда. Отпечаток
         // файла это тоже заметит, но разрешение mtime не повод рисковать.
         gyrfalcon_index::semantic::cache::forget(&п.путь);
@@ -417,7 +613,7 @@ impl Server {
         if итог.is_ok() {
             п.страж.признать_догнанным(файлы);
         }
-        итог.map(|_| ())
+        итог.map(|_| true)
     }
 
     /// Полная пересборка индекса проекта с подменой файла под замком.
@@ -568,10 +764,14 @@ impl Server {
         }
         match crate::autoupdate::Автодосборка::разобрать(&файлы) {
             Ok(bsl) => match self.применить_инкремент(п, &bsl) {
-                Ok(()) => {
+                Ok(true) => {
                     self.снять_опоздавшие_события(п, &bsl);
                     format!("pull: {} .bsl, инкремент применён", bsl.len())
                 }
+                Ok(false) => format!(
+                    "pull: {} .bsl, инкремент отложен — индекс пересобирается или подменён",
+                    bsl.len()
+                ),
                 Err(e) => format!("ОШИБКА инкремента после pull: {e:?}"),
             },
             Err(crate::autoupdate::Отказ::ЕстьМетаданные { xml, bsl }) => {
@@ -620,6 +820,11 @@ impl Server {
                 "индекс {} удалён инструментом delete_project, пока вызов ждал очереди",
                 п.путь.display()
             ));
+        }
+        // Повтор проверки из `открыть` — уже под замком: метка могла
+        // появиться, пока вызов ждал очереди.
+        if let Some(м) = gyrfalcon_index::rebuild::живая(&п.путь) {
+            return Err(gyrfalcon_index::rebuild::отказ(&п.путь, &м));
         }
         let c = п.взять()?;
         let r = tools::call(&c, profile, имя, args);
@@ -869,6 +1074,24 @@ impl Server {
                                 }),
                             );
                         }
+                    }
+                }
+                // Пересборка — часть того же ответа: проект в списке есть,
+                // а вызовы по нему сейчас получают отказ.
+                if let Some(м) = gyrfalcon_index::rebuild::живая(&p.индекс) {
+                    if let Some(o) = свежесть.as_object_mut() {
+                        o.insert(
+                            "rebuilding".into(),
+                            json!(gyrfalcon_index::rebuild::отказ(&p.индекс, &м)),
+                        );
+                    }
+                }
+                // Итог последней пересборки этим сервером — единственное место,
+                // где агент, запустивший `rebuild_index`, узнаёт, чем кончилось.
+                if let Some(итог) = self.в.сборки.as_ref().and_then(|сб| сб.итог(&p.индекс))
+                {
+                    if let Some(o) = свежесть.as_object_mut() {
+                        o.insert("last_rebuild".into(), итог);
                     }
                 }
                 json!([p.имя, p.исходники, p.модулей, p.методов, p.собран, свежесть])
@@ -1572,5 +1795,141 @@ mod tests {
             начал.elapsed() < Duration::from_secs(2),
             "остановить обязан присоединять нить быстро, а не ждать интервала"
         );
+    }
+
+    // --- MCP-07 п. 11: полная пересборка под работающим сервером ---
+
+    /// Выгрузка из одного общего модуля с одним методом.
+    fn выгрузка(корень: &std::path::Path, метод: &str) {
+        let м = корень.join("src/CommonModules/Мод/Ext");
+        std::fs::create_dir_all(&м).unwrap();
+        std::fs::write(
+            корень.join("src/Configuration.xml"),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<MetaDataObject/>",
+        )
+        .unwrap();
+        std::fs::write(
+            м.join("Module.bsl"),
+            format!("Процедура {метод}() Экспорт\nКонецПроцедуры\n"),
+        )
+        .unwrap();
+    }
+
+    fn методы(s: &Server, id: usize) -> Result<String, String> {
+        let r = s
+            .handle(&format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call",
+                    "params":{{"name":"sql","arguments":{{"query":"SELECT name FROM methods ORDER BY name"}}}}}}"#
+            ))
+            .unwrap();
+        let т = r["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        if r["result"]["isError"] == true {
+            Err(т)
+        } else {
+            Ok(т)
+        }
+    }
+
+    fn стенд(метка: &str) -> (std::path::PathBuf, std::path::PathBuf, Server) {
+        let d = std::env::temp_dir().join(format!(
+            "gyrfalcon-srv-rebuild-{метка}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        выгрузка(&d, "Первая");
+        let индекс = d.join("idx/t.db");
+        gyrfalcon_index::build(&d.join("src"), &индекс, None).unwrap();
+        let s = Server::new(
+            crate::registry::Источник::Один {
+                имя: "t".into(),
+                путь: индекс.clone(),
+            },
+            Profile::All,
+        );
+        (d, индекс, s)
+    }
+
+    #[test]
+    fn полная_пересборка_под_открытым_сервером_видна_следующему_вызову() {
+        let (d, индекс, s) = стенд("swap");
+        let до = методы(&s, 1).unwrap();
+        assert!(до.contains("Первая"), "{до}");
+
+        // Сервер держит соединение в пуле. Сборка поверх обязана пройти — на
+        // Windows только если сервер отпустит файл, увидев метку.
+        выгрузка(&d, "Вторая");
+        gyrfalcon_index::build(&d.join("src"), &индекс, None)
+            .expect("сборка поверх живого индекса под сервером");
+        assert!(!gyrfalcon_index::rebuild::путь_метки(&индекс).exists());
+        assert!(!gyrfalcon_index::rebuild::путь_сборки(&индекс).exists());
+
+        let после = методы(&s, 2).unwrap();
+        assert!(
+            после.contains("Вторая") && !после.contains("Первая"),
+            "{после}"
+        );
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn во_время_пересборки_индекс_не_отдаётся() {
+        let (d, индекс, s) = стенд("busy");
+        assert!(методы(&s, 1).is_ok());
+        let метка = gyrfalcon_index::rebuild::Метка::поставить(&индекс, Some(90_000)).unwrap();
+        let отказ = методы(&s, 2).expect_err("старый индекс во время пересборки не отдаётся");
+        assert!(отказ.contains("пересобирается"), "{отказ}");
+        assert!(отказ.contains("ждать ещё около"), "{отказ}");
+
+        // list_projects проект показывает, но называет пересборку.
+        let r = s
+            .handle(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_projects","arguments":{}}}"#)
+            .unwrap();
+        let т = r["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(т.contains("rebuilding"), "{т}");
+
+        drop(метка);
+        assert!(
+            методы(&s, 4).is_ok(),
+            "после снятия метки индекс снова отдаётся"
+        );
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn неудачная_пересборка_оставляет_живой_индекс_нетронутым() {
+        let (d, индекс, s) = стенд("fail");
+        assert!(методы(&s, 1).unwrap().contains("Первая"));
+        // Остаток прошлой неудачной подмены обязан убираться, а не мешать.
+        std::fs::write(gyrfalcon_index::rebuild::путь_сборки(&индекс), "мусор").unwrap();
+        // Без Configuration.xml сборка отказывает — уже после того, как
+        // поставила метку.
+        std::fs::remove_file(d.join("src/Configuration.xml")).unwrap();
+        assert!(gyrfalcon_index::build(&d.join("src"), &индекс, None).is_err());
+        assert!(
+            !gyrfalcon_index::rebuild::путь_метки(&индекс).exists(),
+            "метка снята и при ошибке"
+        );
+        assert!(
+            !gyrfalcon_index::rebuild::путь_сборки(&индекс).exists(),
+            "недособранный файл убран"
+        );
+        let после = методы(&s, 2).unwrap();
+        assert!(после.contains("Первая"), "живой индекс цел: {после}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn опрос_отпускает_файл_без_вызова() {
+        let (d, индекс, s) = стенд("release");
+        assert!(методы(&s, 1).is_ok());
+        let _метка = gyrfalcon_index::rebuild::Метка::поставить(&индекс, None).unwrap();
+        // Ни одного вызова: соединение закрывает фоновый опрос.
+        std::thread::sleep(ОПРОС * 3);
+        let п = Arc::clone(взять_замок(&s.в.проекты).values().next().unwrap());
+        assert!(взять_замок(&п.свободные).is_empty(), "пул обязан быть пуст");
+        let _ = std::fs::remove_dir_all(d);
     }
 }

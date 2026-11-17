@@ -98,6 +98,9 @@ fn print_help() {
                                        (pull --ff-only по чистой рабочей копии; .bsl — инкрементом,
                                        метаданные — полной пересборкой; или GYRFALCON_GIT_SYNC=15m)
                       [--dict <словарь.db>] словарь векторов для автопересборки (или GYRFALCON_DICT)
+                      [--experimental] экспериментальные инструменты (practice_candidates)
+                      [--allow-rebuild] инструмент rebuild_index: агент запускает полную
+                                       пересборку индекса (только с --profile all)
                       [--semantic-cache-mb 1536]
                                        держать векторы смыслового поиска в памяти
                                        (потолок на все индексы; 0 — читать с диска каждый раз)
@@ -107,9 +110,10 @@ fn print_help() {
                       MCP-сервер (по умолчанию stdio — для клиента вроде Claude Code)
   ui --db <файл.db> [--port 8787]
                       визуальная карта: движения, подсистемы, расширения
-  install [--harness claude|kilo|codex] [--db <файл>] [--plan] [--force]
+  install [--harness claude|kilo|codex] [--db <файл>] [--server-url <адрес>] [--plan] [--force]
                       разложить скилл (правило, когда звать инструменты) и роли;
-                      файлы прежней версии, не правленные вручную, обновляются сами
+                      файлы прежней версии, не правленные вручную, обновляются сами;
+                      --server-url — роли под один сервер по адресу (профиль all)
   skill               напечатать скилл с отметкой версии (то же, что кладёт install)
   status              состояние переноса схемы индекса
   build <путь> --out <файл> [--dict <словарь.db>]  собрать индекс: код, метаданные, семантика
@@ -123,6 +127,9 @@ fn print_help() {
                       вручную добавить правило из JSON; MCP выдаст его только после проверки
   practices discover --db <индекс> --project <имя> [--depth quick|full]
                       явно дополнить существующий профиль кандидатами из BSL-модулей
+  practices mine-code --db <индекс> [--out <файл.json>]
+                      ЭКСПЕРИМЕНТАЛЬНО: кандидаты практик «Конструкции кода» по всей
+                      конфигурации; файл рядом с индексом читает practice_candidates
   practices preview --db <индекс> --project <имя> [--depth quick|full] [--out <report.json>]
                       проверить полный корпус и кандидатов без изменения профиля
   practices accept --db <индекс> --project <имя> --id <id> --sample <N> --matches <N>
@@ -200,6 +207,20 @@ fn cmd_practices(args: &[String]) -> Result<(), String> {
         Some(_) => return Err("--depth: допустимо quick или full".into()),
     };
     match action {
+        "mine-code" => {
+            let db = db.ok_or("practices mine-code требует --db")?;
+            let (path, summary) = gyrfalcon_mcp::practice_code::mine_to_file(
+                std::path::Path::new(&db),
+                out.as_deref().map(std::path::Path::new),
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string(&serde_json::json!({
+                    "out": path.display().to_string(), "summary": summary
+                }))
+                .map_err(|e| e.to_string())?
+            );
+        }
         "import" => {
             let src = src.ok_or("нужен --src")?;
             let project = project.ok_or("нужен --project")?;
@@ -531,6 +552,7 @@ fn cmd_install(args: &[String]) -> Result<(), String> {
     let mut plan = false;
     let mut force = false;
     let mut db = String::from("<путь к индексу>");
+    let mut url: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -547,6 +569,18 @@ fn cmd_install(args: &[String]) -> Result<(), String> {
                 i += 1;
                 db = args.get(i).ok_or("--db без значения")?.clone();
             }
+            "--server-url" => {
+                i += 1;
+                let v = args.get(i).ok_or("--server-url без значения")?;
+                // Адрес вписывается в JSON/TOML как есть — кавычка, обратный
+                // слэш или пробел дали бы битый фрагмент.
+                if v.chars()
+                    .any(|c| c == '"' || c == '\\' || c.is_whitespace())
+                {
+                    return Err(format!("недопустимый адрес сервера: {v}"));
+                }
+                url = Some(v.clone());
+            }
             "--plan" => plan = true,
             "--force" => force = true,
             other => return Err(format!("неизвестный параметр: {other}")),
@@ -556,21 +590,34 @@ fn cmd_install(args: &[String]) -> Result<(), String> {
     if харнесы.is_empty() {
         харнесы = install::Harness::ALL.to_vec();
     }
+    if url.is_some() && db != "<путь к индексу>" {
+        return Err("--db не нужен с --server-url: индексы выбирает запущенный сервис".into());
+    }
 
-    for д in install::install(&харнесы, plan, force) {
+    let подключение = if url.is_some() {
+        install::Подключение::ОдинСервер
+    } else {
+        install::Подключение::ПоПрофилям
+    };
+    for д in install::install(&харнесы, plan, force, подключение) {
         println!("{:<12} {:<6} {}", д.харнес, д.что, д.итог);
         if !д.куда.as_os_str().is_empty() {
             println!("             {}", д.куда.display());
         }
     }
     println!("\nФрагменты конфигурации — вписать самостоятельно.");
-    println!("Серверов ТРИ, по одному на профиль: урезание набора инструментов");
-    println!("держится запуском сервера, а не текстом роли.");
+    if url.is_some() {
+        println!("Сервер ОДИН, по адресу, профиль all: набор инструментов уровня");
+        println!("держит харнес по списку в роли.");
+    } else {
+        println!("Серверов ТРИ, по одному на профиль: урезание набора инструментов");
+        println!("держится запуском сервера, а не текстом роли.");
+    }
     for h in харнесы {
         println!(
             "\n=== {} — MCP ===\n{}",
             h.name(),
-            install::фрагмент(h, &db)
+            install::фрагмент(h, &db, url.as_deref())
         );
         let хуки = install::фрагмент_хуков(h);
         if !хуки.is_empty() {
@@ -598,6 +645,9 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
     // Выключена по умолчанию — как auto_index у образца: сборка трогает
     // файл, которым сервер отвечает, и включать её за человека нельзя.
     let mut auto_update = false;
+    // Пересборка по вызову (`rebuild_index`) — выключена по тем же причинам
+    // и сильнее: это запуск процесса на минуты всех ядер по просьбе агента.
+    let mut allow_rebuild = false;
     // Транспорт: stdio, пока не сказано иное. Порт отдельно от флага, чтобы
     // `--port` без `--http` не молчал, а был назван ошибкой.
     let mut http = false;
@@ -646,6 +696,8 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                 флаг_словаря =
                     Some(PathBuf::from(args.get(i).ok_or("--dict без значения")?));
             }
+            "--experimental" => tools::enable_experimental(),
+            "--allow-rebuild" => allow_rebuild = true,
             "--http" => http = true,
             "--port" => {
                 i += 1;
@@ -726,10 +778,24 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
             .map(PathBuf::from)
     });
 
+    if allow_rebuild && profile != tools::Profile::All {
+        return Err(
+            "--allow-rebuild без --profile all: rebuild_index — пишущая операция, \
+             как delete_project, и выдаётся только профилю all"
+                .into(),
+        );
+    }
+    // Свой бинарь: пересборку ведёт та же версия, что и отвечает по индексу.
+    let бинарь = if allow_rebuild {
+        Some(std::env::current_exe().map_err(|e| format!("путь к своему бинарю не узнать: {e}"))?)
+    } else {
+        None
+    };
     let сервер = server::Server::new(источник, profile)
         .с_автодосборкой(auto_update)
         .с_гит_синхронизацией(гит_синк)
-        .со_словарём(словарь);
+        .со_словарём(словарь)
+        .с_пересборкой(бинарь);
     // Нить синхронизации стартует ДО транспорта: проекты открываются лениво,
     // и поток должен увидеть каждый, который откроется позже.
     if let Some(интервал) = гит_синк {
@@ -786,11 +852,26 @@ fn cmd_update(args: &[String]) -> Result<(), String> {
 
     if файлы.is_empty() {
         println!("Ищу изменившиеся файлы в {} …", src.display());
-        let f =
-            gyrfalcon_index::freshness::check(info.built_at, &info.source_path, &info.git_commit);
+        let f = info.freshness();
         if !f.stale {
             println!("Индекс не отстал — пересобирать нечего.");
             return Ok(());
+        }
+        // Инкремент берёт раскладку расширений из реестра индекса: расширение,
+        // которого там нет, он разобрал бы как чужую категорию `..`.
+        if !f.missing_extensions.is_empty() {
+            return Err(format!(
+                "на диске есть расширения, которых нет в индексе: {} — нужна полная \
+                 сборка: gyrfalcon build <путь> --out <файл>",
+                f.missing_extensions.join(", ")
+            ));
+        }
+        if !f.vanished_extensions.is_empty() {
+            return Err(format!(
+                "расширения из индекса исчезли с диска: {} — нужна полная сборка: \
+                 gyrfalcon build <путь> --out <файл>",
+                f.vanished_extensions.join(", ")
+            ));
         }
         // Обход считает и .xml, а инкремент их не берёт: показываем оба
         // числа, чтобы «учтено меньше, чем изменилось» не выглядело потерей.
@@ -1024,6 +1105,15 @@ fn cmd_build(args: &[String]) -> Result<(), String> {
     println!(
         "  элем. форм    {:>9}  (форм разобрано: {})",
         r.form_elements, r.forms
+    );
+    println!(
+        "  схемы СКД     {:>9}{}",
+        r.dcs_schemas,
+        if r.dcs_unreadable > 0 {
+            format!("  (НЕ РАЗОБРАНО: {})", r.dcs_unreadable)
+        } else {
+            String::new()
+        }
     );
     if r.extensions > 0 {
         // Расширений может не быть вовсе (на БП их нет) — тогда строки нет,

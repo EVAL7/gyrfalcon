@@ -132,9 +132,10 @@ pub const TOOLS: &[Tool] = &[
     Tool {
         name: "object",
         description: "Карточка объекта метаданных: реквизиты с ТИПАМИ и квалификаторами, \
-             табличные части, синонимы, предопределённые, формы, движения по регистрам, \
+             табличные части, синонимы, предопределённые, формы, модули, движения по регистрам, \
              ввод на основании в обе стороны (based_on — на основании чего вводится \
-             объект, basis_for — что вводится на основании него). \
+             объект, basis_for — что вводится на основании него), схемы компоновки \
+             отчёта (dcs) и какие отчёты читают объект (dcs_readers). \
              Собирается из нескольких таблиц за один вызов — не нужно спрашивать по частям. \
              Объекта нет — found: false и похожие имена (similar), без пустых разделов; \
              пустой раздел существующего объекта назван в empty_parts.",
@@ -157,8 +158,10 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "read",
-        description: "Прочитать ТЕЛО ОДНОГО метода по адресу из индекса. Не файл и не модуль: \
-             сначала find, потом read по найденному адресу.",
+        description: "Прочитать ТЕЛО ОДНОГО метода по адресу из индекса — или, без method, \
+             ОГЛАВЛЕНИЕ модуля: все его методы с типом, экспортом, строками и областью, \
+             без тел. Файл целиком не отдаёт. Что в модуле — read по module; модули \
+             объекта — раздел modules карточки object; потом read по методу.",
         schema: schema_read,
     },
     Tool {
@@ -323,8 +326,10 @@ fn schema_object() -> Value {
             "category": {"type": "string", "description":
                 "Категория (Catalogs/Documents/…), если имя неоднозначно"},
             "parts": {"type": "array", "items": {"type": "string"}, "description":
-                "Что включить: attributes, synonyms, predefined, enum_values, movements, based_on, basis_for, forms, rights, options, subscriptions, scheduled_jobs. \
-                 По умолчанию — всё, кроме forms (их бывает много)"}
+                "Что включить: attributes, synonyms, predefined, enum_values, movements, based_on, basis_for, forms, modules, rights, options, subscriptions, scheduled_jobs, \
+                 dcs (схемы компоновки объекта: наборы, источники запросов, ресурсы, вычисляемые поля, параметры, варианты), \
+                 dcs_readers (какие СКД читают этот объект — регистр, документ, справочник). \
+                 По умолчанию — всё, кроме forms (их бывает много) и dcs_readers; dcs — только у отчётов"}
         }),
         &["name"],
     )
@@ -384,10 +389,12 @@ fn schema_detect_changes() -> Value {
 fn schema_read() -> Value {
     обяз(
         json!({
-            "method": {"type": "string"},
-            "module": {"type": "string", "description": "Подстрока пути модуля"}
+            "method": {"type": "string", "description":
+                "Имя метода. Не задан (или *) — оглавление модуля из module"},
+            "module": {"type": "string", "description":
+                "Подстрока пути модуля. Без method — список его методов: тип, экспорт, строки, область"}
         }),
-        &["method"],
+        &[],
     )
 }
 
@@ -452,9 +459,96 @@ fn schema_sql() -> Value {
     )
 }
 
+/// Экспериментальные инструменты: видны только серверу, запущенному с
+/// `--experimental`, и только профилям `all` и `analysis`.
+///
+/// Отдельным списком, а не в `TOOLS`: в роли, скилл и запреты Kilo
+/// попадает только устоявшийся набор. Инструмент, чей ответ — кандидат с
+/// измеренной, но неполной точностью, не должен приходить к агенту по
+/// умолчанию: агент читает ответ инструмента как факт.
+pub const EXPERIMENTAL_TOOLS: &[Tool] = &[Tool {
+    name: "practice_candidates",
+    description: "ЭКСПЕРИМЕНТАЛЬНО. Кандидаты практик проекта из типового кода, направление \
+         «Конструкции кода»: присваивания, которых избегают в обработчике или виде модуля \
+         (K1: Отказ = Ложь в ПередЗаписью и т.п.), и операторы грамматики, которых избегают \
+         (K2: Перейти). Это частота в коде, а не норма — каждую строку сверять со \
+         standards_1c и решать человеку. В ответе — точность направления по экзамену и \
+         признак outdated (индекс пересобран после добычи). Пусто «добыча не запускалась» не значит «практик нет».",
+    schema: crate::practice_code::schema,
+}];
+
+/// Инструменты обслуживания: видны только серверу, запущенному с
+/// `--allow-rebuild`, и только профилю `all` (MCP-04).
+///
+/// Отдельным списком, как и экспериментальные: это первый инструмент, который
+/// ПИШЕТ (запускает сборку, нагружает все ядра на минуты), и по умолчанию
+/// его у сервера нет — в том числе у сервера в контейнере, открытого наружу.
+/// Флаг — поле сервера, а не глобальный переключатель: так его видят тесты
+/// одного сервера и не видят соседние.
+pub const MAINTENANCE_TOOLS: &[Tool] = &[Tool {
+    name: "rebuild_index",
+    description: "Полностью пересобрать индекс проекта по его исходникам — отдельным \
+         процессом, без остановки сервера. Отвечает сразу («запущено»), а не по окончании: \
+         ход и ожидаемое время — поле rebuilding в list_projects, итог последней пересборки \
+         (успех или ошибка, длительность, хвост журнала) — поле last_rebuild там же. На \
+         время сборки вызовы по этому проекту получают отказ «пересобирается». cancel: true \
+         останавливает сборку, запущенную этим сервером; живой индекс при этом цел. Нужна, \
+         когда индекс неполон известным образом: новая версия сервера, правка метаданных \
+         (.xml) — их автодосборка не берёт.",
+    schema: schema_rebuild_index,
+}];
+
+fn schema_rebuild_index() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "project": {
+                "type": "string",
+                "description": "Проект из list_projects. Один, явно: пересборка всех разом \
+                    положила бы машину на десятки минут."
+            },
+            "cancel": {
+                "type": "boolean",
+                "description": "true — остановить идущую пересборку этого проекта, \
+                    запущенную этим сервером."
+            }
+        },
+        "required": ["project"]
+    })
+}
+
+static EXPERIMENTAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Включить экспериментальные инструменты — один раз, при запуске сервера.
+pub fn enable_experimental() {
+    EXPERIMENTAL.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn experimental_on() -> bool {
+    EXPERIMENTAL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Виден ли экспериментальный инструмент профилю при данном флаге.
+fn experimental_allows(profile: Profile, name: &str, on: bool) -> bool {
+    on && matches!(profile, Profile::All | Profile::Analysis)
+        && EXPERIMENTAL_TOOLS.iter().any(|t| t.name == name)
+}
+
+fn list_with(profile: Profile, on: bool) -> Vec<&'static Tool> {
+    TOOLS
+        .iter()
+        .filter(|t| profile.allows(t.name))
+        .chain(
+            EXPERIMENTAL_TOOLS
+                .iter()
+                .filter(|t| experimental_allows(profile, t.name, on)),
+        )
+        .collect()
+}
+
 /// Перечень инструментов, видимых профилю.
 pub fn list(profile: Profile) -> Vec<&'static Tool> {
-    TOOLS.iter().filter(|t| profile.allows(t.name)).collect()
+    list_with(profile, experimental_on())
 }
 
 /// Выполнить инструмент. `Err` — текст для агента, а не паника.
@@ -464,6 +558,18 @@ pub fn call(
     name: &str,
     args: &Value,
 ) -> Result<Value, String> {
+    if EXPERIMENTAL_TOOLS.iter().any(|t| t.name == name) {
+        if !experimental_allows(profile, name, experimental_on()) {
+            return Err(format!(
+                "инструмент '{name}' экспериментальный: он доступен серверу, запущенному \
+                 с --experimental, в профиле all или analysis — см. tools/list"
+            ));
+        }
+        return match name {
+            "practice_candidates" => crate::practice_code::candidates(conn, args),
+            _ => Err(format!("нет такого инструмента: {name}")),
+        };
+    }
     if !profile.allows(name) {
         return Err(format!(
             "инструмент '{name}' недоступен в профиле {profile:?} — см. tools/list"
@@ -966,6 +1072,18 @@ fn find(conn: &Connection, args: &Value) -> Result<Value, String> {
         }
     }
 
+    // Строка метода — по ВСЕМ одноимённым методам индекса, а не по попавшим в
+    // выборку: выборку режет `LIMIT`, и на запросе по префиксу из десятка
+    // одноимённых в неё попадал один — `others: 0` читался как «единственный».
+    // Место — у самого вызываемого; запрос на строку по индексу имени, строк
+    // не больше `limit`.
+    for r in ранжированные.iter_mut().filter(|r| r.kind == "method") {
+        if let Some((место, всего)) = одноимённые_методы(conn, &r.name) {
+            r.payload = место;
+            r.others = всего.saturating_sub(1);
+        }
+    }
+
     let rows: Vec<Value> = ранжированные
         .iter()
         .map(|r| {
@@ -976,14 +1094,18 @@ fn find(conn: &Connection, args: &Value) -> Result<Value, String> {
                 // печатается как 0.949999988079071 — двоичный хвост f32.
                 ((r.score as f64) * 1000.0).round() / 1000.0,
                 r.reason,
-                r.payload
+                r.payload,
+                r.others
             ])
         })
         .collect();
 
     let mut out = json!({
         "query": q,
-        "columns": ["name", "kind", "score", "reason", "details"],
+        // `others` — сколько ещё мест с тем же видом и именем склеено в строку
+        // (одноимённые методы других модулей). `details` — место самого
+        // вызываемого из них; остальные — `callers`/`read` с `module` или `sql`.
+        "columns": ["name", "kind", "score", "reason", "details", "others"],
         "rows": rows,
         "found": ранжированные.len(),
     });
@@ -991,6 +1113,42 @@ fn find(conn: &Connection, args: &Value) -> Result<Value, String> {
         out["semantic_error"] = json!(e);
     }
     Ok(out)
+}
+
+/// Самое вызываемое место метода с этим именем и сколько всего таких методов.
+///
+/// Место в той же форме, что `details` строки метода в `find`: тип, экспорт,
+/// модуль, строка. Связность — тем же сравнением ключа, что в выборке `find`
+/// (`lower()` с кириллицей — `sql::open_readonly`). При равной связности —
+/// экспортный, затем короче путь: общий модуль полезнее формы.
+fn одноимённые_методы(
+    conn: &Connection,
+    имя: &str,
+) -> Option<(Vec<String>, usize)> {
+    let mut st = conn
+        .prepare(
+            "SELECT m.type, m.is_export, mo.rel_path, m.line,
+                    (SELECT COUNT(*) FROM calls c
+                      WHERE c.callee_key = mo.rel_path || '::' || lower(m.name)) AS deg,
+                    COUNT(*) OVER () AS всего
+             FROM methods m JOIN modules mo ON mo.id = m.module_id
+             WHERE m.name = ?1 COLLATE NOCASE
+             ORDER BY deg DESC, m.is_export DESC, length(mo.rel_path), mo.rel_path
+             LIMIT 1",
+        )
+        .ok()?;
+    st.query_row([имя], |r| {
+        Ok((
+            vec![
+                r.get::<_, String>(0).unwrap_or_default(),
+                r.get::<_, i64>(1).unwrap_or(0).to_string(),
+                r.get::<_, String>(2).unwrap_or_default(),
+                r.get::<_, i64>(3).unwrap_or(0).to_string(),
+            ],
+            r.get::<_, i64>(5)? as usize,
+        ))
+    })
+    .ok()
 }
 
 /// Объект в реестре индекса: имена и категории всех объектов.
@@ -1495,7 +1653,7 @@ fn object(conn: &Connection, args: &Value) -> Result<Value, String> {
                 .collect()
         })
         .unwrap_or_else(|| {
-            [
+            let mut p: Vec<String> = [
                 "attributes",
                 "synonyms",
                 "predefined",
@@ -1507,10 +1665,19 @@ fn object(conn: &Connection, args: &Value) -> Result<Value, String> {
                 "options",
                 "subscriptions",
                 "scheduled_jobs",
+                "modules",
             ]
             .iter()
             .map(|s| s.to_string())
-            .collect()
+            .collect();
+            // Отчёт без схемы компоновки — редкость, и карточка отчёта без
+            // неё отвечает не на тот вопрос. У прочих объектов СКД бывает в
+            // макетах обработок, но по умолчанию не спрашивается: пустой
+            // раздел в каждой карточке документа — шум.
+            if категории.contains(&"Reports") {
+                p.push("dcs".into());
+            }
+            p
         });
     let есть = |p: &str| parts.iter().any(|x| x == p);
 
@@ -1643,11 +1810,30 @@ fn object(conn: &Connection, args: &Value) -> Result<Value, String> {
             &[&name, &кат],
         )?;
     }
+    if есть("modules") {
+        // Модули самого объекта (без форм — их бывает десятки, они в forms).
+        // Нужны, чтобы от карточки дойти до оглавления модуля `read` без `sql`:
+        // в живом прогоне слабая модель угадывала колонки `modules` трижды.
+        out["modules"] = выборка(
+            conn,
+            &format!(
+                "SELECT rel_path, module_type,
+                        (SELECT count(*) FROM methods m WHERE m.module_id = mo.id) AS methods{кол_категории}
+                 FROM modules mo
+                 WHERE object_name = ?1 COLLATE NOCASE AND is_form = 0
+                   AND (?2 IS NULL OR category = ?2)
+                 ORDER BY {порядок_категории}rel_path"
+            ),
+            &[&name, &кат],
+        )?;
+        out["modules"]["note"] =
+            json!("оглавление модуля — read с module = rel_path; модули форм — через forms");
+    }
     if тёзки {
         // Пометка с числами по категориям — чтобы «сведены по всем» читалось
         // как «37 = 5 + 32», а не как «у объекта 37 реквизитов».
         let mut по_разделам = Vec::new();
-        for раздел in ["attributes", "predefined", "forms"] {
+        for раздел in ["attributes", "predefined", "forms", "modules"] {
             let Some(строки) = out.get(раздел).and_then(|v| v["rows"].as_array())
             else {
                 continue;
@@ -1676,6 +1862,7 @@ fn object(conn: &Connection, args: &Value) -> Result<Value, String> {
             ("based_on", "based_on.category"),
             ("basis_for", "basis_for.basis"),
             ("forms", "forms.category"),
+            ("modules", "modules.category"),
             ("rights", "rights.element"),
             ("options", "options.elements"),
             ("subscriptions", "subscriptions.objects"),
@@ -1721,6 +1908,20 @@ fn object(conn: &Connection, args: &Value) -> Result<Value, String> {
     if есть("subscriptions") {
         out["subscriptions"] = подписки_объекта(conn, &name, &виды)?;
     }
+    if есть("dcs") {
+        out["dcs"] = if есть_таблица(conn, "dcs_schemas") {
+            схемы_компоновки(conn, &name, &кат)?
+        } else {
+            нет_таблицы("dcs_schemas")
+        };
+    }
+    if есть("dcs_readers") {
+        out["dcs_readers"] = if есть_таблица(conn, "dcs_sources") {
+            читатели_в_скд(conn, &полные)?
+        } else {
+            нет_таблицы("dcs_sources")
+        };
+    }
     if есть("scheduled_jobs") {
         // Обработчик задания — всегда общий модуль, и имя у него точное:
         // подстрокой `Заказ` цеплялись бы задания модуля `ЗаказыСервер`.
@@ -1744,6 +1945,124 @@ fn object(conn: &Connection, args: &Value) -> Result<Value, String> {
         out["empty_parts"] = json!(пустые);
     }
     Ok(out)
+}
+
+/// Схемы компоновки данных объекта: наборы, источники, ресурсы, вычисляемые
+/// поля, параметры, поля с ролью, варианты.
+///
+/// Текст запроса в карточку не кладётся: у «Ведомости по товарам на складах»
+/// УТ он 13 703 знака одного набора. В карточке — длина, сам текст — `sql`.
+fn схемы_компоновки(
+    conn: &Connection,
+    name: &str,
+    кат: &Option<String>,
+) -> Result<Value, String> {
+    let mut st = conn
+        .prepare(
+            "SELECT id, owner_category, template, is_main, file FROM dcs_schemas
+             WHERE owner_name = ?1 AND (?2 IS NULL OR owner_category = ?2)
+             ORDER BY is_main DESC, template",
+        )
+        .map_err(|e| e.to_string())?;
+    let схемы: Vec<(i64, String, String, bool, String)> = st
+        .query_map(rusqlite::params![name, кат], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get::<_, i64>(3)? != 0,
+                r.get(4)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for (id, категория, макет, основная, файл) in &схемы {
+        out.push(json!({
+            "template": макет,
+            "category": категория,
+            "is_main": основная,
+            "file": файл,
+            "datasets": выборка(conn,
+                "SELECT name, kind, parent, object_name, length(query) AS query_len
+                 FROM dcs_datasets WHERE schema_id = ?1 ORDER BY id", &[id])?,
+            "sources": выборка(conn,
+                "SELECT dataset, object_ref, member, kind FROM dcs_sources
+                 WHERE schema_id = ?1 ORDER BY kind, object_ref, member, dataset", &[id])?,
+            "totals": выборка(conn,
+                "SELECT data_path, expression FROM dcs_fields
+                 WHERE schema_id = ?1 AND kind = 'total' ORDER BY rowid", &[id])?,
+            "calculated": выборка(conn,
+                "SELECT data_path, title, expression FROM dcs_fields
+                 WHERE schema_id = ?1 AND kind = 'calculated' ORDER BY rowid", &[id])?,
+            "parameters": выборка(conn,
+                "SELECT name, title, expression, use, value_type FROM dcs_parameters
+                 WHERE schema_id = ?1 ORDER BY rowid", &[id])?,
+            "fields_with_role": выборка(conn,
+                "SELECT dataset, data_path, title, role FROM dcs_fields
+                 WHERE schema_id = ?1 AND kind = 'field' AND role <> '' ORDER BY rowid", &[id])?,
+            "fields_total": conn.query_row(
+                "SELECT count(*) FROM dcs_fields WHERE schema_id = ?1 AND kind = 'field'",
+                [id], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())?,
+            "variants": выборка(conn,
+                "SELECT name, presentation FROM dcs_variants WHERE schema_id = ?1 ORDER BY rowid",
+                &[id])?,
+            "query_sql": format!("SELECT name, query FROM dcs_datasets WHERE schema_id = {id}"),
+        }));
+    }
+    Ok(json!({
+        "count": out.len(),
+        "schemas": out,
+        "note": "sources — упоминания в тексте запроса набора: source — таблица, \
+                 type — ссылочный тип, value — значение в ЗНАЧЕНИЕ(); источник отдельного \
+                 поля не восстанавливается. Текст запроса — sql из query_sql; все поля — \
+                 dcs_fields через sql",
+    }))
+}
+
+/// Какие схемы компоновки читают объект — по упоминаниям в текстах запросов.
+fn читатели_в_скд(conn: &Connection, полные: &[String]) -> Result<Value, String> {
+    let ключи: Vec<String> = полные.iter().map(|п| п.to_lowercase()).collect();
+    let mut rows = Vec::new();
+    let mut st = conn
+        .prepare(
+            "SELECT s.owner_category, s.owner_name, s.template, src.dataset, src.member, src.kind
+             FROM dcs_sources src JOIN dcs_schemas s ON s.id = src.schema_id
+             WHERE src.object_ref_key = ?1
+             ORDER BY src.kind, s.owner_category, s.owner_name, s.template, src.dataset",
+        )
+        .map_err(|e| e.to_string())?;
+    for к in &ключи {
+        let mut q = st.query([к]).map_err(|e| e.to_string())?;
+        while let Some(r) = q.next().map_err(|e| e.to_string())? {
+            let mut ряд = Vec::new();
+            for i in 0..6 {
+                ряд.push(значение(r, i));
+            }
+            rows.push(Value::Array(ряд));
+        }
+    }
+    // Потолок: `Хозрасчетный` в БП читают 390 наборов — 39 тыс. знаков в
+    // одном разделе карточки. Обрезка названа вслух, полный список — sql.
+    const ПОТОЛОК: usize = 200;
+    let всего = rows.len();
+    rows.truncate(ПОТОЛОК);
+    Ok(json!({
+        "columns": ["category", "owner", "template", "dataset", "member", "kind"],
+        "rows": rows,
+        "count": всего,
+        "truncated": всего > ПОТОЛОК,
+        "full_sql": format!(
+            "SELECT s.owner_category, s.owner_name, s.template, src.dataset, src.member, src.kind \
+             FROM dcs_sources src JOIN dcs_schemas s ON s.id = src.schema_id \
+             WHERE src.object_ref_key IN ({})",
+            ключи.iter().map(|к| format!("'{}'", к.replace('\'', "''"))).collect::<Vec<_>>().join(", ")
+        ),
+        "note": "kind: source — читает (таблица запроса), type — ссылочный тип, value — \
+                 значение в ЗНАЧЕНИЕ(). По текстам запросов СКД; запросы в коде модулей — \
+                 в find/grep",
+    }))
 }
 
 /// Метод в индексе: id, имя, модуль, строка.
@@ -2028,8 +2347,22 @@ fn impact(conn: &Connection, args: &Value) -> Result<Value, String> {
 }
 
 fn read(conn: &Connection, args: &Value) -> Result<Value, String> {
-    let method = строка(args, "method").ok_or("нужен параметр method")?;
+    let method = строка(args, "method").filter(|m| !m.trim().is_empty() && m.trim() != "*");
     let module = строка(args, "module").unwrap_or_default();
+    // Без метода — оглавление модуля. До 06.11.2026 `read` требовал имя
+    // метода, и слабая модель в живом прогоне трижды угадывала колонки `sql`
+    // и имена методов (`read` с `*`), чтобы просто узнать, что в модуле есть.
+    // `*` принимается ровно потому, что модель пробовала именно его.
+    let Some(method) = method else {
+        if module.trim().is_empty() {
+            return Err(
+                "нужен параметр method (тело метода) или module (оглавление \
+                        модуля: методы с экспортом и строками)"
+                    .into(),
+            );
+        }
+        return оглавление_модуля(conn, &module);
+    };
 
     let mut st = conn
         .prepare(
@@ -2114,6 +2447,127 @@ fn read(conn: &Connection, args: &Value) -> Result<Value, String> {
         "line": line, "end_line": end_line,
         "body": тело
     }))
+}
+
+/// Сколько модулей-кандидатов показывать при неоднозначном `module`.
+const КАНДИДАТОВ_МОДУЛЯ: usize = 20;
+
+/// Оглавление модуля: методы по порядку строк, без тел.
+///
+/// Модуль ищется подстрокой пути, как в `read` по методу. Точное совпадение
+/// пути побеждает подстроку: `Documents/А/Ext/ObjectModule.bsl` не должен
+/// стать неоднозначным из-за соседнего `ManagerModule.bsl`, раз путь назван
+/// целиком. Сравнение — в Rust: `LIKE` SQLite кириллицу не понижает.
+fn оглавление_модуля(conn: &Connection, module: &str) -> Result<Value, String> {
+    let mut st = conn
+        .prepare(
+            "SELECT mo.id, mo.rel_path,
+                    (SELECT count(*) FROM methods m WHERE m.module_id = mo.id)
+             FROM modules mo WHERE mo.rel_path LIKE ?1
+             ORDER BY length(mo.rel_path), mo.rel_path",
+        )
+        .map_err(|e| e.to_string())?;
+    let ключ = module.trim_matches('/').to_lowercase();
+    let mut кандидаты: Vec<(i64, String, i64)> = st
+        .query_map([format!("%{module}%")], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .map_err(|e| e.to_string())?
+        .filter_map(std::result::Result::ok)
+        .collect();
+    if кандидаты.is_empty() {
+        // `LIKE` понижает только ASCII: `общегоназначения` мимо
+        // `ОбщегоНазначения`. Второй заход — подстрока в Rust по всем путям;
+        // он идёт только после промаха, обычный вызов его не оплачивает.
+        кандидаты = st
+            .query_map(["%"], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|e| e.to_string())?
+            .filter_map(std::result::Result::ok)
+            .filter(|(_, п, _): &(i64, String, i64)| п.to_lowercase().contains(&ключ))
+            .collect();
+    }
+    let точно: Vec<&(i64, String, i64)> = кандидаты
+        .iter()
+        .filter(|(_, п, _)| п.to_lowercase() == ключ)
+        .collect();
+    // Имя модуля вместо пути (`ОбщегоНазначения`) — точный сегмент пути. Без
+    // этого живой вызов на ДО давал 20+ кандидатов `ОбщегоНазначенияБПО…`.
+    let сегмент: Vec<&(i64, String, i64)> = кандидаты
+        .iter()
+        .filter(|(_, п, _)| п.to_lowercase().split('/').any(|часть| часть == ключ))
+        .collect();
+    let лучшие: Vec<&(i64, String, i64)> = if точно.is_empty() {
+        сегмент
+    } else {
+        точно
+    };
+    let выбран = match (лучшие.as_slice(), кандидаты.as_slice()) {
+        ([один], _) => (*один).clone(),
+        (_, [один]) => один.clone(),
+        (_, []) => {
+            return Err(format!(
+                "модуль ~ '{module}' не найден в индексе. Путь модуля — find с \
+                 kind: module; это может значить и то, что модуль не \
+                 проиндексирован — проверьте инструментом coverage"
+            ))
+        }
+        _ => {
+            // Точные совпадения сегмента — первыми: среди них и выбирают.
+            let показ: Vec<&(i64, String, i64)> = лучшие
+                .iter()
+                .copied()
+                .chain(кандидаты.iter().filter(|к| !лучшие.contains(к)))
+                .collect();
+            return Ok(json!({
+                "ambiguous": true,
+                "note": format!(
+                    "под '{module}' подходит модулей: {}; уточните module (путь целиком \
+                     или его уникальная часть). Кандидаты — [путь, методов]{}",
+                    показ.len(),
+                    if показ.len() > КАНДИДАТОВ_МОДУЛЯ {
+                        format!(", показаны первые {КАНДИДАТОВ_МОДУЛЯ}")
+                    } else {
+                        String::new()
+                    }
+                ),
+                "candidates": показ.iter().take(КАНДИДАТОВ_МОДУЛЯ)
+                    .map(|(_, п, n)| json!([п, n])).collect::<Vec<_>>()
+            }));
+        }
+    };
+    let (id, путь, _) = выбран;
+    // Область — самая внутренняя из охватывающих строку объявления: начата
+    // позже всех, а при одной строке начала — кончается раньше.
+    let mut методы = выборка(
+        conn,
+        "SELECT m.name, m.type, m.is_export, m.line, m.end_line,
+                (SELECT r.name FROM regions r
+                  WHERE r.module_id = m.module_id AND r.line <= m.line
+                    AND (r.end_line IS NULL OR r.end_line >= m.line)
+                  ORDER BY r.line DESC, coalesce(r.end_line, 9223372036854775807)
+                  LIMIT 1) AS region,
+                NULLIF(m.params, '') AS params
+         FROM methods m WHERE m.module_id = ?1
+         ORDER BY m.line",
+        &[&id],
+    )?;
+    // Параметры в индексе — сырой текст объявления, с переносами и отступами
+    // многострочных списков: на живом модуле это заметная доля ответа.
+    if let Some(строки) = методы["rows"].as_array_mut() {
+        for ряд in строки {
+            if let Some(Value::String(п)) = ряд.get_mut(6) {
+                *п = п.split_whitespace().collect::<Vec<_>>().join(" ");
+            }
+        }
+    }
+    методы["note"] = json!("is_export: 1 — экспортный; тело метода — read с method и этим module");
+    let пусто = методы["count"] == json!(0);
+    let mut out = json!({"module": путь, "methods": методы});
+    if пусто {
+        // Модуль без методов (только переменные или пустой) — факт, а не сбой.
+        out["note"] = json!("в модуле нет процедур и функций");
+    }
+    Ok(out)
 }
 
 fn overrides(conn: &Connection, args: &Value) -> Result<Value, String> {
@@ -2512,6 +2966,140 @@ mod tests {
         let v = и.вызвать(json!({"method": "НетТакогоМетода"}));
         assert_eq!(v["found"], false, "{v:#}");
         assert!(v["note"].as_str().unwrap().contains("find"), "{v:#}");
+    }
+
+    /// Оглавление модуля настоящей сборкой: методы по строкам, без тел;
+    /// `*` вместо метода — то же самое, а не поиск метода по имени `*`.
+    #[test]
+    fn read_без_метода_отдаёт_оглавление_модуля() {
+        let и = ИндексВызовов::новый("toc");
+        let c = Connection::open(и.0.join("i.db")).unwrap();
+        for a in [
+            json!({"module": "Documents/А/"}),
+            json!({"module": "Documents/А/", "method": "*"}),
+        ] {
+            let v = read(&c, &a).unwrap();
+            assert_eq!(v["module"], "Documents/А/Ext/ObjectModule.bsl", "{v:#}");
+            let имена: Vec<&str> = v["methods"]["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r[0].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                имена,
+                ["Верх", "ОбработкаЗаполнения", "ЗаполнитьПоЗаказуКлиента"],
+                "{v:#}"
+            );
+            assert!(v.get("body").is_none(), "тел в оглавлении нет: {v:#}");
+        }
+    }
+
+    /// Подходят несколько модулей — кандидаты с числом методов, а не первый попавшийся;
+    /// не подходит ни один — отказ с причиной; ни method, ни module — отказ.
+    #[test]
+    fn read_оглавление_неоднозначно_и_не_найдено() {
+        let и = ИндексВызовов::новый("toc-ambiguous");
+        let c = Connection::open(и.0.join("i.db")).unwrap();
+        let v = read(&c, &json!({"module": "ObjectModule"})).unwrap();
+        assert_eq!(v["ambiguous"], true, "{v:#}");
+        assert_eq!(v["candidates"].as_array().unwrap().len(), 2, "{v:#}");
+        assert_eq!(v["candidates"][0][1], 3, "число методов: {v:#}");
+
+        let e = read(&c, &json!({"module": "CommonModules/Нет"})).unwrap_err();
+        assert!(e.contains("не найден") && e.contains("coverage"), "{e}");
+        let e = read(&c, &json!({})).unwrap_err();
+        assert!(e.contains("module"), "{e}");
+    }
+
+    /// Путь основной конфигурации — подстрока пути того же модуля в расширении
+    /// (`../cfe/…`). Названный целиком путь побеждает, а не делает выбор неоднозначным;
+    /// область метода — самая внутренняя.
+    #[test]
+    fn read_оглавление_точный_путь_побеждает_и_область() {
+        let c = индекс_объектов();
+        c.execute_batch(
+            "INSERT INTO modules (id, rel_path, category, object_name, module_type, is_form) VALUES
+               (1,'CommonModules/Сервис/Ext/Module.bsl','CommonModules','Сервис','Module',0),
+               (2,'../cfe/CommonModules/Сервис/Ext/Module.bsl','CommonModules','Сервис','Module',0),
+               (3,'CommonModules/СервисКлиент/Ext/Module.bsl','CommonModules','СервисКлиент','Module',0);
+             INSERT INTO methods (module_id, name, type, is_export, params, line, end_line) VALUES
+               (1,'Внешний','Function',1,'(Парам,
+		Второй = 1)',5,9),
+               (1,'Служебный','Procedure',0,'',12,14),
+               (2,'Расш_Внешний','Function',0,'Парам',3,6);
+             INSERT INTO regions (module_id, name, line, end_line) VALUES
+               (1,'ПрограммныйИнтерфейс',1,10),
+               (1,'СлужебныеПроцедуры',11,20),
+               (1,'Вложенная',11,15);",
+        )
+        .unwrap();
+        let v = read(
+            &c,
+            &json!({"module": "CommonModules/Сервис/Ext/Module.bsl"}),
+        )
+        .unwrap();
+        assert_eq!(v["module"], "CommonModules/Сервис/Ext/Module.bsl", "{v:#}");
+        assert_eq!(
+            v["methods"]["rows"],
+            json!([
+                [
+                    "Внешний",
+                    "Function",
+                    1,
+                    5,
+                    9,
+                    "ПрограммныйИнтерфейс",
+                    "(Парам, Второй = 1)"
+                ],
+                ["Служебный", "Procedure", 0, 12, 14, "Вложенная"]
+            ]),
+            "{v:#}"
+        );
+        let v = read(&c, &json!({"module": "../cfe/"})).unwrap();
+        assert_eq!(v["methods"]["count"], 1, "модуль расширения: {v:#}");
+
+        // Имя модуля вместо пути: `СервисКлиент` не мешает, точный сегмент побеждает.
+        let v = read(&c, &json!({"module": "сервисклиент"})).unwrap();
+        assert_eq!(
+            v["module"], "CommonModules/СервисКлиент/Ext/Module.bsl",
+            "{v:#}"
+        );
+        // `Сервис` — точный сегмент у основной и у расширения: выбирать не за кого,
+        // но они идут первыми, впереди `СервисКлиент`.
+        let v = read(&c, &json!({"module": "Сервис"})).unwrap();
+        assert_eq!(v["ambiguous"], true, "{v:#}");
+        assert_eq!(
+            v["candidates"][2][0], "CommonModules/СервисКлиент/Ext/Module.bsl",
+            "{v:#}"
+        );
+    }
+
+    /// Карточка объекта называет его модули (без форм) с числом методов —
+    /// мост к оглавлению `read` без `sql`.
+    #[test]
+    fn object_модули_объекта_без_форм() {
+        let c = индекс_объектов();
+        c.execute_batch(
+            "INSERT INTO modules (id, rel_path, category, object_name, module_type, form_name, is_form) VALUES
+               (1,'Documents/Р/Ext/ObjectModule.bsl','Documents','РеализацияТоваровУслуг','ObjectModule',NULL,0),
+               (2,'Documents/Р/Ext/ManagerModule.bsl','Documents','РеализацияТоваровУслуг','ManagerModule',NULL,0),
+               (3,'Documents/Р/Forms/Ф/Ext/Form/Module.bsl','Documents','РеализацияТоваровУслуг','FormModule','Ф',1);
+             INSERT INTO methods (module_id, name, type, line, end_line) VALUES
+               (1,'ОбработкаПроведения','Procedure',1,3),
+               (1,'ПередЗаписью','Procedure',4,6),
+               (3,'ПриОткрытии','Procedure',1,2);",
+        )
+        .unwrap();
+        let v = object(&c, &json!({"name": "РеализацияТоваровУслуг"})).unwrap();
+        assert_eq!(
+            v["modules"]["rows"],
+            json!([
+                ["Documents/Р/Ext/ManagerModule.bsl", "ManagerModule", 0],
+                ["Documents/Р/Ext/ObjectModule.bsl", "ObjectModule", 2]
+            ]),
+            "{v:#}"
+        );
     }
 
     /// Реестр объектов типовой УТ в миниатюре.
@@ -3439,8 +4027,26 @@ mod tests {
     }
 
     #[test]
+    fn экспериментальные_только_с_флагом() {
+        let имя = |v: Vec<&Tool>| v.iter().any(|t| t.name == "practice_candidates");
+        assert!(!имя(list_with(Profile::All, false)), "без флага не виден");
+        assert!(имя(list_with(Profile::All, true)));
+        assert!(имя(list_with(Profile::Analysis, true)));
+        assert!(!имя(list_with(Profile::Scout, true)), "разведчику не нужен");
+        // Без флага — громкий отказ, а не «нет такого инструмента».
+        let c = Connection::open_in_memory().unwrap();
+        let e = call(&c, Profile::All, "practice_candidates", &json!({})).unwrap_err();
+        assert!(e.contains("--experimental"), "{e}");
+    }
+
+    #[test]
     fn имена_инструментов_уникальны() {
-        let mut n: Vec<&str> = TOOLS.iter().map(|t| t.name).collect();
+        let mut n: Vec<&str> = TOOLS
+            .iter()
+            .chain(EXPERIMENTAL_TOOLS)
+            .chain(MAINTENANCE_TOOLS)
+            .map(|t| t.name)
+            .collect();
         n.sort_unstable();
         let было = n.len();
         n.dedup();
@@ -3449,7 +4055,7 @@ mod tests {
 
     #[test]
     fn у_каждого_инструмента_есть_схема_и_описание() {
-        for t in TOOLS {
+        for t in TOOLS.iter().chain(MAINTENANCE_TOOLS) {
             let s = (t.schema)();
             assert_eq!(s["type"], "object", "{}: схема не объект", t.name);
             assert!(
@@ -3465,5 +4071,75 @@ mod tests {
         let c = Connection::open_in_memory().unwrap();
         let e = call(&c, Profile::Scout, "sql", &json!({"query": "SELECT 1"})).unwrap_err();
         assert!(e.contains("недоступен"), "получено: {e}");
+    }
+
+    /// Связность по графу в `find` у русских имён: вызываемый метод выше
+    /// одноимённого невызываемого. Без `lower()` с кириллицей (sql.rs) сигнал
+    /// был нулём у всех русских имён — и порядок решала очерёдность в таблице.
+    #[test]
+    fn find_поднимает_вызываемый_метод_с_русским_именем() {
+        let d = std::env::temp_dir().join(format!("gyrfalcon-find-deg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let src = d.join("src");
+        let модуль = |имя: &str, текст: &str| {
+            let м = src.join(format!("CommonModules/{имя}/Ext"));
+            std::fs::create_dir_all(&м).unwrap();
+            std::fs::write(м.join("Module.bsl"), текст).unwrap();
+        };
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(
+            src.join("Configuration.xml"),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<MetaDataObject/>",
+        )
+        .unwrap();
+        // Вызываемый — второй по порядку (Б после А): иначе тест прошёл бы
+        // и без сигнала, на одной очерёдности строк.
+        модуль("Альфа", "Процедура Обработать() Экспорт\nКонецПроцедуры\n");
+        модуль("Бета", "Процедура Обработать() Экспорт\nКонецПроцедуры\n");
+        модуль(
+            "Вызывающий",
+            "Процедура Звать()\n\tБета.Обработать();\n\tБета.Обработать();\n\tБета.Обработать();\nКонецПроцедуры\n",
+        );
+        let индекс = d.join("t.db");
+        gyrfalcon_index::build(&src, &индекс, None).unwrap();
+        let c = crate::sql::open_readonly(&индекс).unwrap();
+        let вызовов: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM calls WHERE callee_key LIKE 'CommonModules/Бета/%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(вызовов, 3, "сборка обязана разрешить вызовы общего модуля");
+        let v = call(
+            &c,
+            Profile::All,
+            "find",
+            &json!({"query": "Обработать", "kind": "method", "limit": 5}),
+        )
+        .unwrap();
+        let пути: Vec<String> = v["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r[0] == "Обработать")
+            .map(|r| r[4][2].as_str().unwrap_or_default().to_string())
+            .collect();
+        assert!(
+            пути.first().is_some_and(|p| p.contains("Бета")),
+            "вызываемый метод должен быть первым: {пути:?}\n{v}"
+        );
+        let строка = v["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r[0] == "Обработать")
+            .unwrap();
+        assert_eq!(
+            строка[5], 1,
+            "одноимённый метод Альфа назван счётчиком: {v}"
+        );
+        drop(c);
+        let _ = std::fs::remove_dir_all(d);
     }
 }
