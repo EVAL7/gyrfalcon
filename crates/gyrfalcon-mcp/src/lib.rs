@@ -30,4 +30,5 @@ pub mod server;
 pub mod sql;
 pub mod standards_1c;
 pub mod tools;
+pub mod type_names;
 pub mod ui;

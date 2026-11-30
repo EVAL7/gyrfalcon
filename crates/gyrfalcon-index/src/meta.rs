@@ -254,9 +254,19 @@ pub fn parse_object(path: &Path, category: &str, rel_path: &str) -> Option<MetaO
     let mut child_depth = 0usize;
     // Собираем ли сейчас типы (внутри `<Type>`).
     let mut in_type = 0usize;
-    // Внутри `<Synonym>` — синоним берётся из `v8:content` первого языка.
+    // Внутри `<Synonym>` — синоним берётся из `v8:content` на русском, а без
+    // русского — из первого языка. До 30.11.2026 брался первый язык всегда, и
+    // у документа в живой конфигурации в индекс лёг английский «Purchase plan»,
+    // хотя в интерфейсе документ зовётся «Заявка на закупку»: порядок языков в
+    // выгрузке не обязан начинаться с русского.
     let mut in_synonym = 0usize;
+    // Русский уже взят — остальные языки этого `<Synonym>` не нужны.
     let mut synonym_taken = false;
+    // Из ЭТОГО `<Synonym>` что-то уже записано (запасной язык) — русский
+    // вправе его заменить. Отличает «заменяю свой запасной» от «затираю
+    // синоним, записанный раньше другим блоком».
+    let mut synonym_any = false;
+    let mut synonym_lang: Option<String> = None;
 
     let mut buf = Vec::new();
     loop {
@@ -271,7 +281,12 @@ pub fn parse_object(path: &Path, category: &str, rel_path: &str) -> Option<MetaO
                     "Synonym" => {
                         in_synonym += 1;
                         synonym_taken = false;
+                        synonym_any = false;
+                        synonym_lang = None;
                     }
+                    // Язык — свой у каждого `v8:item`; сбрасывается, чтобы
+                    // пункт без `v8:lang` не унаследовал язык соседа.
+                    "item" if in_synonym > 0 => synonym_lang = None,
                     // Подчинённые объекты — плоским списком внутри ChildObjects.
                     //
                     // Одно и то же имя тега бывает И подчинённым объектом,
@@ -419,13 +434,19 @@ pub fn parse_object(path: &Path, category: &str, rel_path: &str) -> Option<MetaO
                             obj.name = txt.to_string();
                         }
                     }
-                    // Синоним: первый `v8:content` внутри `<Synonym>`.
+                    "lang" if in_synonym > 0 => synonym_lang = Some(txt.to_string()),
+                    // Синоним: русский `v8:content`, без него — первый по порядку.
                     "content" if in_synonym > 0 && !synonym_taken => {
-                        synonym_taken = true;
-                        if let Some(a) = cur.as_mut() {
-                            a.synonym = Some(txt.to_string());
-                        } else if obj.synonym.is_none() && ts_name.is_none() {
-                            obj.synonym = Some(txt.to_string());
+                        let русский = synonym_lang.as_deref() == Some("ru");
+                        if русский || !synonym_any {
+                            if let Some(a) = cur.as_mut() {
+                                a.synonym = Some(txt.to_string());
+                                synonym_any = true;
+                            } else if ts_name.is_none() && (obj.synonym.is_none() || synonym_any) {
+                                obj.synonym = Some(txt.to_string());
+                                synonym_any = true;
+                            }
+                            synonym_taken = русский;
                         }
                     }
                     // Состав подсистемы.
@@ -734,6 +755,48 @@ mod tests {
         assert_eq!(o.synonym.as_deref(), Some("Товары"));
         // Три реквизита: два своих и один в табличной части.
         assert_eq!(o.attributes.len(), 3, "{:?}", o.attributes);
+    }
+
+    #[test]
+    fn синоним_берётся_русский_а_не_первый() {
+        // Живой случай: английский стоит в выгрузке первым.
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core">
+  <Document uuid="x">
+    <Properties>
+      <Name>ПланЗакупок</Name>
+      <Synonym>
+        <v8:item><v8:lang>en</v8:lang><v8:content>Purchase plan</v8:content></v8:item>
+        <v8:item><v8:lang>ru</v8:lang><v8:content>Заявка на закупку</v8:content></v8:item>
+      </Synonym>
+    </Properties>
+    <ChildObjects>
+      <Attribute uuid="a1">
+        <Properties>
+          <Name>Валюта</Name>
+          <Synonym>
+            <v8:item><v8:lang>en</v8:lang><v8:content>Currency</v8:content></v8:item>
+            <v8:item><v8:lang>ru</v8:lang><v8:content>Валюта</v8:content></v8:item>
+          </Synonym>
+          <Type><v8:Type>cfg:CatalogRef.Валюты</v8:Type></Type>
+        </Properties>
+      </Attribute>
+      <Attribute uuid="a2">
+        <Properties>
+          <Name>Комментарий</Name>
+          <Synonym><v8:item><v8:lang>en</v8:lang><v8:content>Comment</v8:content></v8:item></Synonym>
+          <Type><v8:Type>xs:string</v8:Type></Type>
+        </Properties>
+      </Attribute>
+    </ChildObjects>
+  </Document>
+</MetaDataObject>"#;
+        let p = во_временный_файл("ПланЗакупок.xml", xml);
+        let o = parse_object(&p, "Documents", "Documents/ПланЗакупок.xml").unwrap();
+        assert_eq!(o.synonym.as_deref(), Some("Заявка на закупку"));
+        assert_eq!(o.attributes[0].synonym.as_deref(), Some("Валюта"));
+        // Русского нет — остаётся единственный, а не пусто.
+        assert_eq!(o.attributes[1].synonym.as_deref(), Some("Comment"));
     }
 
     #[test]
