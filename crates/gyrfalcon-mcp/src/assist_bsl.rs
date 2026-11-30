@@ -402,7 +402,10 @@ fn attributes(conn: &Connection, object: &str, category: &str) -> Result<Value, 
         .query_map(rusqlite::params![object, category, ATTR_LIMIT], |r| {
             Ok(json!({
                 "name": r.get::<_, String>(0)?,
-                "type": r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                // Подсказка для кода на встроенном языке — и тип в его записи.
+                "type": crate::type_names::значение_типа_по_русски(
+                    &r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                ),
                 "kind": r.get::<_, String>(2)?,
                 "table_section": r.get::<_, String>(3)?,
             }))

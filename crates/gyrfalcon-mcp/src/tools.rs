@@ -1745,8 +1745,14 @@ fn object(conn: &Connection, args: &Value) -> Result<Value, String> {
             ),
             &[&name, &кат],
         )?;
-        out["attributes"]["note"] =
-            json!("пустой attr_kind = attribute (умолчание); отсутствующий квалификатор = неприменим к типу");
+        crate::type_names::перевести_колонку(&mut out["attributes"], "attr_type");
+        out["attributes"]["note"] = json!(
+            "пустой attr_kind = attribute (умолчание); отсутствующий квалификатор = неприменим к типу; \
+             типы — в записи встроенного языка (СправочникСсылка.X, Строка); имя без \
+             подтверждённого русского соответствия показано как хранится. В sql колонка \
+             object_attributes.attr_type хранит запись XML-выгрузки (CatalogRef.X, String) — \
+             фильтровать по ней надо в этой записи"
+        );
     }
     if есть("synonyms") {
         out["synonyms"] = выборка(
@@ -3165,6 +3171,14 @@ mod tests {
         );
         assert_eq!(v["attributes"]["count"], 1, "{v:#}");
         assert_eq!(v["empty_parts"], json!(["movements"]), "{v:#}");
+        // Тип — в записи встроенного языка, а не XML-выгрузки (хранится `CatalogRef.…`).
+        // Связка с SQL-псевдонимом `attr_type`: переименуют колонку — упадёт здесь,
+        // а не молча вернёт английский.
+        assert_eq!(
+            v["attributes"]["rows"][0][1],
+            json!("СправочникСсылка.Контрагенты"),
+            "{v:#}"
+        );
     }
 
     /// `category` работает: не та категория — «не найдено» с перечнем, где имя есть.
