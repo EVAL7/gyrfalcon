@@ -177,14 +177,28 @@ fn properties_pairs(text: &str) -> Vec<(Vec<String>, String)> {
     out
 }
 
-/// Синоним первого языка: `Synonym/item/content`.
+/// Синоним `Synonym/item/content`: русский, без него — первый по порядку.
+///
+/// До 30.11.2026 брался первый язык всегда — та же ошибка, что в `meta.rs`:
+/// порядок языков в выгрузке не обязан начинаться с русского.
 fn take_synonym(pairs: &[(Vec<String>, String)]) -> Option<String> {
-    pairs
-        .iter()
-        .find(|(p, _)| {
-            p.iter().any(|t| t == "Synonym") && p.last().map(String::as_str) == Some("content")
-        })
-        .map(|(_, v)| v.clone())
+    let в_синониме = |p: &Vec<String>, тег: &str| {
+        p.iter().any(|t| t == "Synonym") && p.last().map(String::as_str) == Some(тег)
+    };
+    let mut первый: Option<&String> = None;
+    let mut язык: Option<&str> = None;
+    for (p, v) in pairs {
+        if в_синониме(p, "lang") {
+            язык = Some(v.as_str());
+        } else if в_синониме(p, "content") {
+            if язык == Some("ru") {
+                return Some(v.clone());
+            }
+            первый.get_or_insert(v);
+            язык = None;
+        }
+    }
+    первый.cloned()
 }
 
 /// Значение прямого свойства — тега непосредственно внутри `Properties`,
@@ -455,6 +469,25 @@ mod tests {
         f.write_all(&[0xEF, 0xBB, 0xBF]).unwrap();
         f.write_all(xml.as_bytes()).unwrap();
         p
+    }
+
+    #[test]
+    fn синоним_русский_даже_если_он_не_первый() {
+        let путь = |хвост: &str| -> Vec<String> {
+            ["Properties", "Synonym", "item", хвост]
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+        };
+        let пары = vec![
+            (путь("lang"), "en".to_string()),
+            (путь("content"), "On posting".to_string()),
+            (путь("lang"), "ru".to_string()),
+            (путь("content"), "При проведении".to_string()),
+        ];
+        assert_eq!(take_synonym(&пары).as_deref(), Some("При проведении"));
+        // Русского нет — первый, а не пусто.
+        assert_eq!(take_synonym(&пары[..2]).as_deref(), Some("On posting"));
     }
 
     const ПОДПИСКА: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
