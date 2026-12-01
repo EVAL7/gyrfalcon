@@ -79,8 +79,20 @@ jobs:
       - name: Тулчейн
         uses: dtolnay/rust-toolchain@stable
 
+      # Статический CRT — из .cargo/config.toml; RUSTFLAGS здесь не задавать:
+      # переменная перекрыла бы его целиком.
       - name: Сборка
         run: cargo build --release -p gyrfalcon-mcp
+
+      # Выпускной exe обязан запускаться без VC++ Redistributable (Server Core,
+      # чистый контейнер). Имя DLL лежит в таблице импорта строкой.
+      - name: Импорты exe
+        shell: bash
+        run: |
+          if grep -aiq 'vcruntime140' target/release/gyrfalcon.exe; then
+            echo "::error::gyrfalcon.exe импортирует VCRUNTIME140.dll — CRT связан динамически"
+            exit 1
+          fi
 
       - name: Черновик релиза
         shell: bash

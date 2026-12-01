@@ -8,12 +8,16 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: -D warnings
 
 jobs:
   check:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    env:
+      # RUSTFLAGS перекрывает rustflags из .cargo/config.toml целиком, а не
+      # дополняет. Без +crt-static здесь Windows-сборка CI молча вышла бы с
+      # динамическим CRT — шаг «Импорты exe» ниже это ловит.
+      RUSTFLAGS: ${{ matrix.os == 'windows-latest' && '-D warnings -C target-feature=+crt-static' || '-D warnings' }}
     strategy:
       fail-fast: false
       matrix:
@@ -40,6 +44,18 @@ jobs:
 
       - name: Сборка
         run: cargo build --workspace --all-targets
+
+      # Бинарь под Windows не должен зависеть от VC++ Redistributable: без него
+      # на чистой системе exe падает с 0xC0000135 ещё до main. Имя DLL лежит в
+      # таблице импорта строкой; у статически связанного exe его нет вовсе.
+      - name: Импорты exe
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          if grep -aiq 'vcruntime140' target/debug/gyrfalcon.exe; then
+            echo "::error::gyrfalcon.exe импортирует VCRUNTIME140.dll — CRT связан динамически"
+            exit 1
+          fi
 
       - name: Тесты
         run: cargo test --workspace

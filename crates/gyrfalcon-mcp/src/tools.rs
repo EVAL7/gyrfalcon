@@ -17,7 +17,7 @@
 //! возвращает модуль целиком.
 
 use crate::sql;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 
 /// Профиль набора: какие инструменты видит роль (решение Р-104).
@@ -328,8 +328,10 @@ fn schema_object() -> Value {
             "parts": {"type": "array", "items": {"type": "string"}, "description":
                 "Что включить: attributes, synonyms, predefined, enum_values, movements, based_on, basis_for, forms, modules, rights, options, subscriptions, scheduled_jobs, \
                  dcs (схемы компоновки объекта: наборы, источники запросов, ресурсы, вычисляемые поля, параметры, варианты), \
-                 dcs_readers (какие СКД читают этот объект — регистр, документ, справочник). \
-                 По умолчанию — всё, кроме forms (их бывает много) и dcs_readers; dcs — только у отчётов"}
+                 dcs_readers (какие СКД читают этот объект — регистр, документ, справочник), \
+                 register_kind (вид регистра накопления — остатков или оборотов — и его виртуальные таблицы). \
+                 По умолчанию — всё, кроме forms (их бывает много) и dcs_readers; dcs — только у отчётов, \
+                 register_kind — только у регистров накопления"}
         }),
         &["name"],
     )
@@ -1690,6 +1692,11 @@ fn object(conn: &Connection, args: &Value) -> Result<Value, String> {
             if категории.contains(&"Reports") {
                 p.push("dcs".into());
             }
+            // Вид регистра накопления решает, какие виртуальные таблицы у него
+            // есть; без него модель предлагает `.Остатки` оборотному регистру.
+            if категории.contains(&"AccumulationRegisters") {
+                p.push("register_kind".into());
+            }
             p
         });
     let есть = |p: &str| parts.iter().any(|x| x == p);
@@ -1927,6 +1934,9 @@ fn object(conn: &Connection, args: &Value) -> Result<Value, String> {
     if есть("subscriptions") {
         out["subscriptions"] = подписки_объекта(conn, &name, &виды)?;
     }
+    if есть("register_kind") {
+        out["register_kind"] = вид_регистра_накопления(conn, &name)?;
+    }
     if есть("dcs") {
         out["dcs"] = if есть_таблица(conn, "dcs_schemas") {
             схемы_компоновки(conn, &name, &кат)?
@@ -1964,6 +1974,63 @@ fn object(conn: &Connection, args: &Value) -> Result<Value, String> {
         out["empty_parts"] = json!(пустые);
     }
     Ok(out)
+}
+
+/// Вид регистра накопления и следующие из него виртуальные таблицы.
+///
+/// `register_type` — как в выгрузке (`Balance` / `Turnovers`), рядом — перечень
+/// виртуальных таблиц в записи языка запросов. У оборотного регистра
+/// отсутствующие таблицы названы явно: молчание о них модель читает как
+/// «есть, просто не показали».
+fn вид_регистра_накопления(
+    conn: &Connection,
+    имя: &str,
+) -> Result<Value, String> {
+    if !есть_таблица(conn, "accumulation_registers") {
+        return Ok(нет_таблицы("accumulation_registers"));
+    }
+    let строка: Option<(Option<String>, String)> = conn
+        .query_row(
+            "SELECT register_type, file FROM accumulation_registers
+             WHERE name = ?1 COLLATE NOCASE ORDER BY file LIMIT 1",
+            [имя],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some((вид, файл)) = строка else {
+        return Ok(json!({
+            "register_type": null,
+            "note": "это имя не значится среди регистров накопления индекса"
+        }));
+    };
+    Ok(match вид.as_deref() {
+        Some("Turnovers") => json!({
+            "register_type": "Turnovers",
+            "kind": "оборотный",
+            "virtual_tables": ["Обороты"],
+            "absent_virtual_tables": ["Остатки", "ОстаткиИОбороты"],
+            "note": "регистр оборотов: остатков не хранит, виртуальных таблиц Остатки и \
+                     ОстаткиИОбороты у него нет — запрос к ним не пройдёт",
+            "file": файл,
+        }),
+        Some("Balance") => json!({
+            "register_type": "Balance",
+            "kind": "остатков",
+            "virtual_tables": ["Остатки", "Обороты", "ОстаткиИОбороты"],
+            "file": файл,
+        }),
+        Some(иное) => json!({
+            "register_type": иное,
+            "note": "значение RegisterType не из известных (Balance, Turnovers) — показано как в выгрузке",
+            "file": файл,
+        }),
+        None => json!({
+            "register_type": null,
+            "note": "в XML регистра свойства RegisterType не нашлось — вид не определён",
+            "file": файл,
+        }),
+    })
 }
 
 /// Схемы компоновки данных объекта: наборы, источники, ресурсы, вычисляемые
@@ -3119,6 +3186,94 @@ mod tests {
             ]),
             "{v:#}"
         );
+    }
+
+    /// Вид регистра накопления доходит от XML до карточки `object`.
+    ///
+    /// Индекс собирается настоящей сборкой из выгрузки с оборотным регистром
+    /// и регистром остатков: проверяется вся цепочка — разбор, таблица,
+    /// раздел карточки, — а не запрос против вручную заполненной таблицы.
+    #[test]
+    fn object_вид_регистра_накопления() {
+        let d = std::env::temp_dir().join("gyrfalcon-register-kind");
+        let _ = std::fs::remove_dir_all(&d);
+        let w = |p: &str, t: &str| {
+            let f = d.join("src").join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, t).unwrap();
+        };
+        w(
+            "Configuration.xml",
+            "<MetaDataObject><Configuration><Properties><Name>Т</Name>\
+             </Properties></Configuration></MetaDataObject>",
+        );
+        for (имя, вид) in [("Продажи", "Turnovers"), ("ТоварыНаСкладах", "Balance")]
+        {
+            w(
+                &format!("AccumulationRegisters/{имя}.xml"),
+                &format!(
+                    r#"<MetaDataObject xmlns:v8="http://v8.1c.ru/8.1/data/core">
+  <AccumulationRegister uuid="r">
+    <Properties>
+      <Name>{имя}</Name>
+      <Synonym><v8:item><v8:lang>ru</v8:lang><v8:content>{имя}</v8:content></v8:item></Synonym>
+      <RegisterType>{вид}</RegisterType>
+    </Properties>
+    <ChildObjects>
+      <Dimension uuid="d1"><Properties><Name>Номенклатура</Name></Properties></Dimension>
+      <Resource uuid="r1"><Properties><Name>Количество</Name></Properties></Resource>
+    </ChildObjects>
+  </AccumulationRegister>
+</MetaDataObject>"#
+                ),
+            );
+            // Сборка без единого модуля отказывает (`NoModules`).
+            w(
+                &format!("AccumulationRegisters/{имя}/Ext/RecordSetModule.bsl"),
+                "Процедура ПередЗаписью(Отказ, Замещение)\nКонецПроцедуры\n",
+            );
+        }
+        gyrfalcon_index::build(&d.join("src"), &d.join("i.db"), None).unwrap();
+        let c = Connection::open(d.join("i.db")).unwrap();
+
+        let v = object(&c, &json!({"name": "Продажи"})).unwrap();
+        let вид = &v["register_kind"];
+        assert_eq!(вид["register_type"], "Turnovers", "{v:#}");
+        assert_eq!(вид["kind"], "оборотный", "{v:#}");
+        assert_eq!(вид["virtual_tables"], json!(["Обороты"]), "{v:#}");
+        assert_eq!(
+            вид["absent_virtual_tables"],
+            json!(["Остатки", "ОстаткиИОбороты"]),
+            "{v:#}"
+        );
+        assert!(вид["note"].as_str().unwrap().contains("Остатки"), "{v:#}");
+
+        let v = object(&c, &json!({"name": "ТоварыНаСкладах"})).unwrap();
+        let вид = &v["register_kind"];
+        assert_eq!(вид["register_type"], "Balance", "{v:#}");
+        assert_eq!(
+            вид["virtual_tables"],
+            json!(["Остатки", "Обороты", "ОстаткиИОбороты"]),
+            "{v:#}"
+        );
+        assert!(вид.get("absent_virtual_tables").is_none(), "{v:#}");
+
+        // Индекс схемы 7 (таблицы нет): раздел говорит «пересоберите», а не молчит.
+        c.execute_batch("DROP TABLE accumulation_registers;")
+            .unwrap();
+        let v = object(&c, &json!({"name": "Продажи"})).unwrap();
+        assert_eq!(v["register_kind"]["unavailable"], true, "{v:#}");
+
+        drop(c);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Раздел вида регистра — только у регистров накопления.
+    #[test]
+    fn object_вида_регистра_нет_у_прочих() {
+        let c = индекс_объектов();
+        let v = object(&c, &json!({"name": "РеализацияТоваровУслуг"})).unwrap();
+        assert!(v.get("register_kind").is_none(), "{v:#}");
     }
 
     /// Реестр объектов типовой УТ в миниатюре.

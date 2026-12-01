@@ -101,6 +101,11 @@ pub struct MetaObject {
     pub default_object_form: Option<String>,
     /// Форма списка по умолчанию.
     pub default_list_form: Option<String>,
+    /// Вид регистра накопления: `<RegisterType>` — `Balance` (остатков) или
+    /// `Turnovers` (оборотов). Только у `AccumulationRegisters`. От него зависит,
+    /// какие виртуальные таблицы у регистра есть: у оборотного нет `Остатки`
+    /// и `ОстаткиИОбороты`, и без этого поля навигатор не мог этого сказать.
+    pub register_type: Option<String>,
     /// Путь файла относительно корня выгрузки — как у прежнего инструмента, через `/`.
     pub source_file: String,
     /// Разбор споткнулся. Не «файла нет» — именно XML оказался неразбираем.
@@ -461,6 +466,16 @@ pub fn parse_object(path: &Path, category: &str, rel_path: &str) -> Option<MetaO
                     }
                     "Item" if stack.iter().any(|s| s == "Owners") => {
                         obj.owners.push(txt.to_string());
+                    }
+                    // Свойство самого регистра, а не измерения или ресурса:
+                    // вне подчинённого объекта и табличной части.
+                    "RegisterType"
+                        if category == "AccumulationRegisters"
+                            && cur.is_none()
+                            && ts_name.is_none()
+                            && obj.register_type.is_none() =>
+                    {
+                        obj.register_type = Some(txt.to_string());
                     }
                     "DefaultObjectForm" => obj.default_object_form = Some(txt.to_string()),
                     "DefaultListForm" => obj.default_list_form = Some(txt.to_string()),
@@ -1037,6 +1052,38 @@ mod tests {
         for c in ["CommonModules", "Roles", "CommonCommands", "XDTOPackages"] {
             assert!(CATEGORIES.contains(&c), "категория {c} потеряна");
         }
+    }
+
+    /// Вид регистра накопления берётся из свойств самого регистра. Одноимённое
+    /// свойство у другого вида объекта (регистр сведений его не имеет, но
+    /// чужая выгрузка не обязана быть аккуратной) в вид не попадает.
+    #[test]
+    fn вид_регистра_накопления_читается() {
+        let регистр = |вид: &str| {
+            format!(
+                r#"<MetaDataObject xmlns:v8="http://v8.1c.ru/8.1/data/core">
+  <AccumulationRegister uuid="r">
+    <Properties>
+      <Name>Продажи</Name>
+      <RegisterType>{вид}</RegisterType>
+    </Properties>
+    <ChildObjects>
+      <Resource uuid="r1"><Properties><Name>Сумма</Name></Properties></Resource>
+    </ChildObjects>
+  </AccumulationRegister>
+</MetaDataObject>"#
+            )
+        };
+        for вид in ["Turnovers", "Balance"] {
+            let p = во_временный_файл(&format!("Рег{вид}.xml"), &регистр(вид));
+            let o =
+                parse_object(&p, "AccumulationRegisters", "AccumulationRegisters/Р.xml").unwrap();
+            assert_eq!(o.register_type.as_deref(), Some(вид));
+            assert_eq!(o.attributes.len(), 1, "ресурс не потерян");
+        }
+        let p = во_временный_файл("РегСведений.xml", &регистр("Turnovers"));
+        let o = parse_object(&p, "InformationRegisters", "InformationRegisters/Р.xml").unwrap();
+        assert_eq!(o.register_type, None);
     }
 
     #[test]
