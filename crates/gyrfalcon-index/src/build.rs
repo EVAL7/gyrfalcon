@@ -712,6 +712,9 @@ fn write_metadata(
             "INSERT INTO subsystem_content (subsystem_name, subsystem_synonym, object_ref, file)
              VALUES (?1,?2,?3,?4)",
         )?;
+        let mut ins_ar = tx.prepare(
+            "INSERT INTO accumulation_registers (name, register_type, file) VALUES (?1,?2,?3)",
+        )?;
         let mut ins_eo = tx.prepare(
             "INSERT INTO extension_objects
              (extension_name, category, object_name, belonging, source_file)
@@ -822,6 +825,16 @@ fn write_metadata(
                 ins_dt.execute(rusqlite::params![
                     obj.name,
                     json_array(&obj.type_refs),
+                    obj.source_file
+                ])?;
+            }
+            // Строка — у каждого регистра, даже без `<RegisterType>`: NULL
+            // говорит «в выгрузке не нашлось», а отсутствие строки читалось бы
+            // как «индекс этого не знает».
+            if obj.category == "AccumulationRegisters" {
+                ins_ar.execute(rusqlite::params![
+                    obj.name,
+                    obj.register_type,
                     obj.source_file
                 ])?;
             }

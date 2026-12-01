@@ -1,0 +1,9 @@
+# Статический CRT под Windows: бинарь не должен зависеть от VC++ Redistributable.
+# С динамическим CRT exe импортирует VCRUNTIME140.dll и на чистой Windows
+# (Server Core, контейнер без vc_redist) падает с 0xC0000135 ещё до main.
+#
+# Переменная окружения RUSTFLAGS перекрывает эту настройку целиком, а не
+# дополняет её. Поэтому CI и выпуск проверяют импорты собранного exe
+# (.github/workflows), а не верят этому файлу на слово.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

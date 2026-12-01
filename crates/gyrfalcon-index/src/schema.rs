@@ -227,6 +227,12 @@ pub const OWN_TABLES: &[Table] = &[
         reference_rows: 3_437,
         implemented: true,
     },
+    Table {
+        name: "accumulation_registers",
+        purpose: "вид регистра накопления: register_type Balance (остатков) / Turnovers                   (оборотов) — у оборотного нет виртуальных таблиц Остатки и ОстаткиИОбороты",
+        reference_rows: 0,
+        implemented: true,
+    },
     // СКД (MCP-04): связь таблиц — `schema_id` = `dcs_schemas.id`.
     Table {
         name: "dcs_schemas",
