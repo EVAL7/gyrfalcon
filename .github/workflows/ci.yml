@@ -59,3 +59,10 @@ jobs:
 
       - name: Тесты
         run: cargo test --workspace
+
+      # Служба Windows — под настоящим диспетчером служб: ставится, отвечает,
+      # снимается. Тест помечен ignore: ему нужны Windows и права
+      # администратора, поэтому руками он запускается явно, а здесь — всегда.
+      - name: Служба под SCM
+        if: runner.os == 'Windows'
+        run: cargo test -p gyrfalcon-mcp --test service -- --ignored
