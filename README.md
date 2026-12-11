@@ -71,6 +71,8 @@ MCP, три харнесса из коробки. Ни рантайма, ни о
 
 **Скачать готовый бинарь** — [релизы](https://github.com/aleksandrgradoboev-svg/gyrfalcon/releases/latest).
 Один файл, больше ничего не нужно: ни Rust, ни Python, ни Docker, ни ключа API.
+Под Windows библиотека времени выполнения C вшита статически: VC++
+Redistributable не нужен, exe запускается и на чистом Server Core.
 
 ```bash
 # собрать индекс по выгрузке конфигурации
