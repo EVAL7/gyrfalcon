@@ -6,9 +6,7 @@
 //! девятью инструментами и профилями под роль (Р-101, Р-104). Плюс прежние
 //! команды сборки и замера.
 
-use gyrfalcon_mcp::{
-    gitsync, hooks, http, install, mcp_http, project_practices, registry, server, tools,
-};
+use gyrfalcon_mcp::{hooks, http, install, launch, mcp_http, project_practices, service};
 
 use gyrfalcon_index::schema;
 use gyrfalcon_parser::scan;
@@ -44,6 +42,12 @@ fn main() {
         }
         Some("serve") => {
             if let Err(e) = cmd_serve(&args[1..]) {
+                eprintln!("ошибка: {e}");
+                std::process::exit(1);
+            }
+        }
+        Some("service") => {
+            if let Err(e) = cmd_service(&args[1..]) {
                 eprintln!("ошибка: {e}");
                 std::process::exit(1);
             }
@@ -110,6 +114,13 @@ fn print_help() {
                       MCP-сервер (по умолчанию stdio — для клиента вроде Claude Code)
   ui --db <файл.db> [--port 8787]
                       визуальная карта: движения, подсистемы, расширения
+  service install <флаги serve> [--name gyrfalcon] [--account localservice]
+                      [--startup auto|manual] [--log <файл>] [--plan]
+                      служба Windows (только в сборке под Windows): зарегистрировать
+                      в SCM и запустить; транспорт — HTTP, конфигурация службы — её
+                      командная строка; --plan — что будет сделано, ничего не меняя
+  service uninstall [--name gyrfalcon]   остановить и снять службу
+  service start|stop|restart|status [--name gyrfalcon]
   install [--harness claude|kilo|codex] [--db <файл>] [--server-url <адрес>] [--plan] [--force]
                       разложить скилл (правило, когда звать инструменты) и роли;
                       файлы прежней версии, не правленные вручную, обновляются сами;
@@ -654,188 +665,24 @@ fn cmd_install(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Поднять MCP-сервер на stdio.
+/// Поднять MCP-сервер: stdio по умолчанию, HTTP по флагу.
+///
+/// Разбор флагов — в `launch`: им же пользуется `service`, и вторая копия
+/// разошлась бы с первой.
 ///
 /// Индекс обязателен параметром: базы «по умолчанию» у сервера нет намеренно —
 /// молчаливый выбор чужого индекса даёт правдоподобные ответы про другую
 /// конфигурацию, а это худший род ошибки.
 fn cmd_serve(args: &[String]) -> Result<(), String> {
-    let mut db: Option<PathBuf> = None;
-    let mut index_dir: Option<PathBuf> = None;
-    let mut profile = tools::Profile::All;
-    // Выключена по умолчанию — как auto_index у образца: сборка трогает
-    // файл, которым сервер отвечает, и включать её за человека нельзя.
-    let mut auto_update = false;
-    // Пересборка по вызову (`rebuild_index`) — выключена по тем же причинам
-    // и сильнее: это запуск процесса на минуты всех ядер по просьбе агента.
-    let mut allow_rebuild = false;
-    // Транспорт: stdio, пока не сказано иное. Порт отдельно от флага, чтобы
-    // `--port` без `--http` не молчал, а был назван ошибкой.
-    let mut http = false;
-    let mut port: Option<u16> = None;
-    let mut bind: Option<String> = None;
-    let mut workers: Option<usize> = None;
-    // Векторы смыслового поиска в памяти. Включено для сервера и только для
-    // него: он живёт долго, и перечитывать 580 тысяч векторов на каждый
-    // `find` (1,4 из 1,8 с, замер 01.10.2026) дороже, чем держать их.
-    let mut semantic_cache_mb: usize = 1536;
-    // Автосинхронизация git: периодический pull --ff-only и обновление
-    // индекса. Выключена по умолчанию — pull меняет чужую рабочую копию,
-    // и решать это за человека нельзя.
-    let mut флаг_гит_синка: Option<String> = None;
-    // Словарь векторов для автоматических полных пересборок: без него
-    // пересборка индекса, собранного со словарём, деградирует семантику
-    // до random indexing — молча.
-    let mut флаг_словаря: Option<PathBuf> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--db" => {
-                i += 1;
-                db = Some(PathBuf::from(args.get(i).ok_or("--db без значения")?));
-            }
-            "--index-dir" => {
-                i += 1;
-                index_dir = Some(PathBuf::from(
-                    args.get(i).ok_or("--index-dir без значения")?,
-                ));
-            }
-            "--profile" => {
-                i += 1;
-                let v = args.get(i).ok_or("--profile без значения")?;
-                profile = tools::Profile::parse(v)
-                    .ok_or_else(|| format!("неизвестный профиль '{v}': all | analysis | scout"))?;
-            }
-            "--auto-update" => auto_update = true,
-            "--git-sync" => {
-                i += 1;
-                флаг_гит_синка =
-                    Some(args.get(i).ok_or("--git-sync без значения (например: 15m)")?.clone());
-            }
-            "--dict" => {
-                i += 1;
-                флаг_словаря =
-                    Some(PathBuf::from(args.get(i).ok_or("--dict без значения")?));
-            }
-            "--experimental" => tools::enable_experimental(),
-            "--allow-rebuild" => allow_rebuild = true,
-            "--http" => http = true,
-            "--port" => {
-                i += 1;
-                port = Some(
-                    args.get(i)
-                        .ok_or("--port без значения")?
-                        .parse()
-                        .map_err(|_| "--port: не число")?,
-                );
-            }
-            "--bind" => {
-                i += 1;
-                bind = Some(args.get(i).ok_or("--bind без значения")?.clone());
-            }
-            "--workers" => {
-                i += 1;
-                workers = Some(
-                    args.get(i)
-                        .ok_or("--workers без значения")?
-                        .parse()
-                        .map_err(|_| "--workers: не число")?,
-                );
-            }
-            "--semantic-cache-mb" => {
-                i += 1;
-                semantic_cache_mb = args
-                    .get(i)
-                    .ok_or("--semantic-cache-mb без значения")?
-                    .parse()
-                    .map_err(|_| "--semantic-cache-mb: не число")?;
-            }
-            other => return Err(format!("неизвестный параметр: {other}")),
-        }
-        i += 1;
-    }
-    // Молча проглотить эти флаги значило бы соврать: человек их задал,
-    // а слушать никто не начнёт.
-    if port.is_some() && !http {
-        return Err("--port без --http: транспорт stdio порта не слушает. \
-             Нужен HTTP — добавьте --http"
-            .into());
-    }
-    if bind.is_some() && !http {
-        return Err(
-            "--bind без --http: транспорт stdio интерфейсов не слушает. \
-             Нужен HTTP — добавьте --http"
-                .into(),
-        );
-    }
-    if workers.is_some() && !http {
-        return Err(
-            "--workers без --http: транспорт stdio обслуживает одного клиента. \
-             Нужен HTTP — добавьте --http"
-                .into(),
-        );
-    }
-    let источник = registry::Источник::из_аргументов(db, index_dir)?;
-    gyrfalcon_index::semantic::set_cache_limit(semantic_cache_mb);
+    let запуск = launch::разобрать(args, false)?;
+    let сервер = запуск.собрать()?;
+    запуск.пустить_гит_синк(&сервер);
+    mcp_http::serve(сервер, запуск.интерфейс(), запуск.порт(), запуск.потоков())
+}
 
-    // Интервал синхронизации: флаг имеет приоритет, env — запасной путь
-    // (в Docker/compose менять флаги перезапуском контейнера неудобно).
-    // «off»/«0» в env — явное выключение, а не ошибка формата.
-    let гит_синк = match флаг_гит_синка {
-        Some(текст) => Some(gitsync::разобрать_интервал(&текст)?),
-        None => match std::env::var("GYRFALCON_GIT_SYNC") {
-            Ok(v) => match v.trim() {
-                "" | "off" | "0" => None,
-                иное => Some(gitsync::разобрать_интервал(иное)?),
-            },
-            Err(_) => None,
-        },
-    };
-    // Словарь для автопересборки — тем же правилом: флаг > env.
-    let словарь = флаг_словаря.or_else(|| {
-        std::env::var("GYRFALCON_DICT")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .map(PathBuf::from)
-    });
-
-    if allow_rebuild && profile != tools::Profile::All {
-        return Err(
-            "--allow-rebuild без --profile all: rebuild_index — пишущая операция, \
-             как delete_project, и выдаётся только профилю all"
-                .into(),
-        );
-    }
-    // Свой бинарь: пересборку ведёт та же версия, что и отвечает по индексу.
-    let бинарь = if allow_rebuild {
-        Some(std::env::current_exe().map_err(|e| format!("путь к своему бинарю не узнать: {e}"))?)
-    } else {
-        None
-    };
-    let сервер = server::Server::new(источник, profile)
-        .с_автодосборкой(auto_update)
-        .с_гит_синхронизацией(гит_синк)
-        .со_словарём(словарь)
-        .с_пересборкой(бинарь);
-    // Нить синхронизации стартует ДО транспорта: проекты открываются лениво,
-    // и поток должен увидеть каждый, который откроется позже.
-    if let Some(интервал) = гит_синк {
-        let _ручка = сервер.запустить_гит_синк();
-        eprintln!(
-            "git-синхронизация: каждые {}",
-            gitsync::описать_интервал(интервал)
-        );
-    }
-    if http {
-        mcp_http::serve(
-            сервер,
-            bind.as_deref().unwrap_or(mcp_http::ПЕТЛЯ),
-            port.unwrap_or(mcp_http::ПОРТ),
-            workers.unwrap_or(mcp_http::ПОТОКОВ),
-        )
-    } else {
-        сервер.run().map_err(|e| e.to_string())
-    }
+/// Команда `service`: служба Windows из самого бинаря.
+fn cmd_service(args: &[String]) -> Result<(), String> {
+    service::выполнить(service::разобрать(args)?)
 }
 
 /// Инкрементальная пересборка: догнать индекс, не собирая заново.

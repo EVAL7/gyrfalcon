@@ -1,0 +1,17 @@
+[package]
+name = "gyrfalcon-service"
+description = "Служба Windows: установка, снятие и работа под диспетчером служб"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+
+# Обе зависимости нужны только сборке под Windows; на остальных системах
+# крейт отвечает отказом «доступно только в Windows».
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8.1"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }

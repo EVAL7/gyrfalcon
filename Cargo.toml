@@ -4,6 +4,7 @@ members = [
     "crates/gyrfalcon-parser",
     "crates/gyrfalcon-index",
     "crates/gyrfalcon-mcp",
+    "crates/gyrfalcon-service",
 ]
 
 [workspace.package]
@@ -17,6 +18,7 @@ repository = "https://github.com/aleksandrgradoboev-svg/gyrfalcon"
 [workspace.dependencies]
 gyrfalcon-parser = { path = "crates/gyrfalcon-parser", version = "0.1.0" }
 gyrfalcon-index  = { path = "crates/gyrfalcon-index",  version = "0.1.0" }
+gyrfalcon-service = { path = "crates/gyrfalcon-service", version = "0.1.0" }
 
 anyhow = "1"
 thiserror = "2"

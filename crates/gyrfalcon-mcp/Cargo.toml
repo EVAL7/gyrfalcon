@@ -20,6 +20,7 @@ path = "src/main.rs"
 gyrfalcon-index.workspace = true
 rusqlite.workspace = true
 gyrfalcon-parser.workspace = true
+gyrfalcon-service.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
