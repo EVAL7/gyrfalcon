@@ -166,9 +166,7 @@ fn в_выгрузке(выгрузка: &Path, спека: &str, файл: &str
     let внутри = if спека == "." {
         файл
     } else {
-        файл
-            .strip_prefix(&format!("{спека}/"))
-            .unwrap_or(файл)
+        файл.strip_prefix(&format!("{спека}/")).unwrap_or(файл)
     };
     выгрузка.join(внутри.replace('/', std::path::MAIN_SEPARATOR_STR))
 }
@@ -260,7 +258,8 @@ impl ГитСинк {
 
     fn записать(&self, итог: String) {
         *self.последний_итог.lock().unwrap() = Some(итог);
-        self.последняя_попытка.store(Self::сейчас(), Ordering::Release);
+        self.последняя_попытка
+            .store(Self::сейчас(), Ordering::Release);
     }
 
     /// Один такт: pull и список приехавших файлов ВНУТРИ выгрузки.
@@ -324,16 +323,21 @@ impl ГитСинк {
             self.записать(format!("ОШИБКА pull: {e}"));
             return Err(format!("ОШИБКА pull: {e}"));
         }
-        self.последняя_попытка.store(Self::сейчас(), Ordering::Release);
+        self.последняя_попытка
+            .store(Self::сейчас(), Ordering::Release);
         let стало = gyrfalcon_index::git::head(&корень);
         if стало == было {
             return Ok(vec![]);
         }
         *self.последний_коммит.lock().unwrap() = стало.clone();
 
-        let диапазон = format!("{}..{}", было.unwrap_or_default(), стало.unwrap_or_default());
-        let diff = git(&верх, &["diff", "--name-only", &диапазон, "--", &спека])
-            .unwrap_or_default();
+        let диапазон = format!(
+            "{}..{}",
+            было.unwrap_or_default(),
+            стало.unwrap_or_default()
+        );
+        let diff =
+            git(&верх, &["diff", "--name-only", &диапазон, "--", &спека]).unwrap_or_default();
         Ok(diff
             .lines()
             .map(|l| l.trim())
@@ -402,7 +406,9 @@ mod tests {
     fn чистая_копия_это_пустой_статус() {
         assert!(рабочая_копия_чистая(""));
         assert!(рабочая_копия_чистая("\n \n"));
-        assert!(!рабочая_копия_чистая(" M src/CommonModules/А/Ext/Module.bsl\n"));
+        assert!(!рабочая_копия_чистая(
+            " M src/CommonModules/А/Ext/Module.bsl\n"
+        ));
         // Untracked — тоже грязь: новый файл в выгрузке не хуже изменённого.
         assert!(!рабочая_копия_чистая("?? src/новый-каталог/\n"));
     }
@@ -437,10 +443,7 @@ mod tests {
             п.w("src/семя.txt", "семя\n");
             п.git(&п.клон, &["add", "-A"]);
             п.git(&п.клон, &["commit", "-q", "-m", "init"]);
-            п.git(
-                &п.клон,
-                &["remote", "add", "origin", "../origin.git"],
-            );
+            п.git(&п.клон, &["remote", "add", "origin", "../origin.git"]);
             п.git(&п.клон, &["push", "-q", "-u", "origin", "HEAD"]);
             п.git(&база, &["clone", "-q", "origin.git", "второй"]);
             п
@@ -494,21 +497,32 @@ mod tests {
         // Выгрузка — ВНУТРИ репозитория (клон/src): обычный случай 1С.
         // Индекса нет (db-путь фиктивный) — перечитывание корня не сработает
         // и не должно: корень здоров с самого начала.
-        ГитСинк::новый(&клон.join("нет.db"), &клон.join("src"), Some(Duration::from_secs(60)))
+        ГитСинк::новый(
+            &клон.join("нет.db"),
+            &клон.join("src"),
+            Some(Duration::from_secs(60)),
+        )
     }
 
     #[test]
     fn pull_привозит_bsl_и_xml_в_пределах_выгрузки() {
         let п = Пара::новый("pull");
-        п.перевалка("src/CommonModules/А/Ext/Module.bsl", "Функция А() Экспорт\nКонецФункции\n");
+        п.перевалка(
+            "src/CommonModules/А/Ext/Module.bsl",
+            "Функция А() Экспорт\nКонецФункции\n",
+        );
         п.перевалка("src/Catalogs/Товары.xml", "<MetaDataObject/>\n");
         // Правка ВНЕ выгрузки: в diff попасть не обязана.
         п.перевалка("доки/README.md", "текст\n");
         let синхр = синк(&п.клон);
         let файлы = синхр.тянуть().expect("чистая копия — pull обязан пройти");
         assert_eq!(файлы.len(), 2, "в diff — только файлы выгрузки: {файлы:?}");
-        assert!(файлы.iter().any(|f| f.extension().is_some_and(|x| x == "bsl")));
-        assert!(файлы.iter().any(|f| f.extension().is_some_and(|x| x == "xml")));
+        assert!(файлы
+            .iter()
+            .any(|f| f.extension().is_some_and(|x| x == "bsl")));
+        assert!(файлы
+            .iter()
+            .any(|f| f.extension().is_some_and(|x| x == "xml")));
         let st = синхр.состояние();
         assert!(st["last_commit"].as_str().is_some_and(|s| !s.is_empty()));
     }
@@ -548,7 +562,8 @@ mod tests {
         let д = std::env::temp_dir().join("gyrfalcon-gitsync-невgit");
         let _ = std::fs::remove_dir_all(&д);
         std::fs::create_dir_all(&д).unwrap();
-        let синхр = ГитСинк::новый(&д.join("нет.db"), &д, Some(Duration::from_secs(60)));
+        let синхр =
+            ГитСинк::новый(&д.join("нет.db"), &д, Some(Duration::from_secs(60)));
         let err = синхр.тянуть().expect_err("не репозиторий");
         assert!(err.contains("не в git"), "{err}");
         let _ = std::fs::remove_dir_all(&д);

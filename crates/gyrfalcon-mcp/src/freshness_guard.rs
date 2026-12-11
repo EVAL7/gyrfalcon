@@ -317,7 +317,9 @@ impl FreshnessGuard {
             b.unchecked = None;
         }
         self.состояние.изменено.store(0, Ordering::Release);
-        self.состояние.изменено_событиями.store(0, Ordering::Release);
+        self.состояние
+            .изменено_событиями
+            .store(0, Ordering::Release);
         self.состояние.очередь.lock().unwrap().clear();
         self.состояние.примеры.lock().unwrap().clear();
     }

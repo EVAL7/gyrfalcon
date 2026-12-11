@@ -308,7 +308,9 @@ impl Server {
     }
 
     /// Включить автосинхронизацию git с заданным интервалом.
-    pub fn с_гит_синхронизацией(self, интервал: Option<Duration>) -> Self {
+    pub fn с_гит_синхронизацией(
+        self, интервал: Option<Duration>
+    ) -> Self {
         self.настроить(|в| в.гит_интервал = интервал)
     }
 
@@ -580,7 +582,9 @@ impl Server {
         // Закрыть читающие соединения на время записи (см. `догнать`).
         let _запись = п.замок.write().unwrap_or_else(PoisonError::into_inner);
         if п.удалён.load(Ordering::Acquire) {
-            return Err(crate::autoupdate::Отказ::Сбой("проект удалён".into()));
+            return Err(crate::autoupdate::Отказ::Сбой(
+                "проект удалён".into(),
+            ));
         }
         // Идёт полная пересборка: писать в индекс, который вот-вот подменят,
         // незачем, а открытое пишущее соединение помешало бы подмене.
@@ -656,8 +660,7 @@ impl Server {
             // Свободные соединения закрываются: держат старый файл занятым,
             // и rename поверх него отказал бы. Занятых нет — замок на запись.
             взять_замок(&п.свободные).clear();
-            std::fs::rename(&темп, &п.путь)
-                .map_err(|e| format!("не подменить индекс: {e}"))?;
+            std::fs::rename(&темп, &п.путь).map_err(|e| format!("не подменить индекс: {e}"))?;
             gyrfalcon_index::semantic::cache::forget(&п.путь);
             // Сторож должен узнать о НОВОЙ базе: старые счётчики и очередь
             // говорили про индекс, которого больше нет.
@@ -686,21 +689,19 @@ impl Server {
         let для_нити = Arc::clone(&стоп);
         let нить = std::thread::Builder::new()
             .name("git-sync".into())
-            .spawn(move || {
-                loop {
-                    let (замок, вар) = &*для_нити;
-                    let (остановлен, _) = {
-                        let охрана = замок.lock().unwrap();
-                        if *охрана {
-                            break;
-                        }
-                        вар.wait_timeout(охрана, интервал).unwrap()
-                    };
-                    if *остановлен {
+            .spawn(move || loop {
+                let (замок, вар) = &*для_нити;
+                let (остановлен, _) = {
+                    let охрана = замок.lock().unwrap();
+                    if *охрана {
                         break;
                     }
-                    сервер.такт_гит();
+                    вар.wait_timeout(охрана, интервал).unwrap()
+                };
+                if *остановлен {
+                    break;
                 }
+                сервер.такт_гит();
             })
             .expect("нить git-sync");
         Some(ГитСинкПоток {
@@ -801,7 +802,9 @@ impl Server {
     /// неё — некому; здесь поток фоновый, и подождать полсекунды бесплатно.
     /// Убираются только пути ПРИЕХАВШИЕ: локальная правка, случившаяся в
     /// окно ожидания, в очередь встала и в ней останется.
-    fn снять_опоздавшие_события(&self, п: &Проект, файлы: &[PathBuf]) {
+    fn снять_опоздавшие_события(
+        &self, п: &Проект, файлы: &[PathBuf]
+    ) {
         std::thread::sleep(Duration::from_millis(700));
         п.страж.признать_догнанным(файлы);
     }
@@ -1013,7 +1016,8 @@ impl Server {
         // карты всё это время значило бы не давать открывать проекты.
         let открытые = взять_замок(&self.в.проекты).clone();
         let строки: Vec<Value> = self
-            .в.источник
+            .в
+            .источник
             .перечислить()
             .into_iter()
             .map(|p| {
@@ -1048,7 +1052,8 @@ impl Server {
                             }
                             // Git-синхронизация — та же честность: «не тянется»
                             // обязано отличаться от «тянуть нечего».
-                            if let Some(состояние) = п.гит.состояние().as_object() {
+                            if let Some(состояние) = п.гит.состояние().as_object()
+                            {
                                 for (k, v) in состояние {
                                     o.insert(k.clone(), v.clone());
                                 }
@@ -1557,10 +1562,8 @@ mod tests {
 
     impl ГитСервер {
         fn новый(метка: &str) -> Self {
-            let база = std::env::temp_dir().join(format!(
-                "gyrfalcon-srvgit-{метка}-{}",
-                std::process::id()
-            ));
+            let база = std::env::temp_dir()
+                .join(format!("gyrfalcon-srvgit-{метка}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&база);
             std::fs::create_dir_all(&база).unwrap();
             let git = |корень: &PathBuf, a: &[&str]| {
@@ -1738,7 +1741,9 @@ mod tests {
             "новое из origin\n",
         );
         // Локальная правка в выгрузке: человек важнее синхронизации.
-        let ф = гс.клон.join("src/CommonModules/ОбщегоНазначения/Ext/Module.bsl");
+        let ф = гс
+            .клон
+            .join("src/CommonModules/ОбщегоНазначения/Ext/Module.bsl");
         let mut т = std::fs::read_to_string(&ф).unwrap();
         т.push_str("// локальная правка\n");
         std::fs::write(&ф, т).unwrap();
