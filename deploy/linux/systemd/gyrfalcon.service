@@ -1,0 +1,85 @@
+# gyrfalcon — MCP-сервер по коду 1С (BSL), транспорт Streamable HTTP.
+#
+# Куда: /etc/systemd/system/gyrfalcon.service
+# Как ставить и настраивать: README.md рядом с этим файлом.
+#
+# Аргументы запуска живут не здесь, а в /etc/gyrfalcon/gyrfalcon.env:
+# этот файл заменяется при обновлении комплекта, и вписанные в него флаги
+# пропали бы вместе с ним.
+
+[Unit]
+Description=gyrfalcon — MCP-сервер по коду 1С (BSL)
+Documentation=https://github.com/aleksandrgradoboev-svg/gyrfalcon#readme
+# Петля доступна и без сети. Если --bind называет адрес в сети, служба
+# должна стартовать после того, как адрес настроен, — тогда нужны две строки:
+#   Wants=network-online.target
+#   After=network-online.target network.target
+After=network.target
+# Предел перезапусков считается за минуту, а не за умолчательные 10 секунд:
+# с паузой в 3 с (RestartSec ниже) за 10 с успевают три попытки, до пяти
+# дело не доходит, и служба с неисправимыми настройками крутилась бы вечно.
+StartLimitIntervalSec=60
+
+[Service]
+Type=exec
+User=gyrfalcon
+Group=gyrfalcon
+EnvironmentFile=/etc/gyrfalcon/gyrfalcon.env
+
+# Домашний каталог — на месте состояния: у системного пользователя дома нет,
+# а без него git (проверка свежести, --git-sync) и кэш справки платформы
+# не знают, куда писать.
+Environment=HOME=/var/lib/gyrfalcon
+# Относительные пути в аргументах считаются отсюда.
+WorkingDirectory=/var/lib/gyrfalcon
+
+# $GYRFALCON_ARGS — без фигурных скобок, и это не дело вкуса. systemd 247
+# (Debian 11) форму со скобками — ${GYRFALCON_ARGS} — передаёт одним
+# аргументом целиком, кавычки внутри остаются буквами, и сервер получает
+# неразобранную строку вместо флагов. Форма без скобок режет по пробелам
+# и понимает кавычки; проверено на systemd 247.3.
+ExecStart=/usr/local/bin/gyrfalcon serve $GYRFALCON_ARGS
+
+# Упал (убит, аварийный выход) — поднять. Отказ при старте из-за
+# неисправимых настроек (занятый порт, неверный флаг) перезапусками не
+# лечится: после пяти попыток за минуту systemd оставит службу в failed
+# и назовёт причину «start-limit-hit».
+Restart=on-failure
+RestartSec=3
+
+# /var/lib/gyrfalcon: создаётся при первом запуске и принадлежит службе.
+# Это единственное место, куда ей можно писать — индексы с --auto-update
+# и журналы пересборки лежат здесь.
+StateDirectory=gyrfalcon
+
+# Сервер только читает индексы и отвечает по HTTP: прав ему нужно столько
+# же, сколько образу в контейнере. Ниже — то, что он обязан переносить;
+# если настройка просит большего (см. README, «Что просит права»), нужное
+# добавляют отдельным файлом в gyrfalcon.service.d/, а не правкой этого.
+NoNewPrivileges=yes
+ProtectSystem=strict
+# /home и /root — читать можно, писать нельзя: выгрузки часто лежат в доме
+# разработчика, и совсем закрыть их нельзя.
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictNamespaces=yes
+# Слушать петлю и отвечать по ней; больше серверу в сеть не нужно.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target

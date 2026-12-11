@@ -14,6 +14,9 @@
 *.db-shm
 *.sqlite
 *.sqlite3
+# Тот же словарь в комплекте systemd (deploy/linux/systemd/): без него комплект
+# неполон — словарь нужен каждой сборке индекса со смысловым поиском.
+!deploy/linux/systemd/dictionary-all-configs.db
 
 # --- исходники 1С: чужой код, коммерческая тайна ---
 /fixtures/configs/
