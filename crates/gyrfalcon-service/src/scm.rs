@@ -239,24 +239,39 @@ pub fn установить(р: &Регистрация) -> Result<(), String> {
         account_name: р.учётка.имя_scm(&р.имя),
         account_password: None,
     };
+    // CHANGE_CONFIG — право менять настройки, а START — требование SCM к
+    // дескриптору, которым задают перезапуск при сбое (ChangeServiceConfig2:
+    // «If the service controller handles the SC_ACTION_RESTART action,
+    // hService must have the SERVICE_START access right»). Без START служба
+    // создаётся, а действия при сбое получают «отказано в доступе».
     let служба = менеджер
-        .create_service(&сведения, ServiceAccess::CHANGE_CONFIG)
+        .create_service(
+            &сведения,
+            ServiceAccess::CHANGE_CONFIG | ServiceAccess::START,
+        )
         .map_err(|e| отказ(&р.имя, e))?;
     // Служба уже зарегистрирована: отказ настройки обязан сказать, что
     // снята она не была, — иначе следующая установка услышит «уже установлена»
-    // и не поймёт, откуда та взялась.
+    // и не поймёт, откуда та взялась. Настроек несколько: отказ называет ту,
+    // что не прошла, — по общему «отказано в доступе» причину не найти.
+    let не_настроена = |что: &str, e: windows_service::Error| {
+        format!(
+            "служба «{}» зарегистрирована, но не настроена ({}): {}. \
+             Снять: gyrfalcon service uninstall",
+            р.имя,
+            что,
+            отказ(&р.имя, e)
+        )
+    };
     служба
         .set_description(&р.описание)
-        .and_then(|()| служба.update_failure_actions(перезапуски()))
-        .and_then(|()| служба.set_failure_actions_on_non_crash_failures(true))
-        .map_err(|e| {
-            format!(
-                "служба «{}» зарегистрирована, но не настроена: {}. \
-                 Снять: gyrfalcon service uninstall",
-                р.имя,
-                отказ(&р.имя, e)
-            )
-        })
+        .map_err(|e| не_настроена("описание", e))?;
+    служба
+        .update_failure_actions(перезапуски())
+        .map_err(|e| не_настроена("действия при сбое", e))?;
+    служба
+        .set_failure_actions_on_non_crash_failures(true)
+        .map_err(|e| не_настроена("действия при сбое без аварийного выхода", e))
 }
 
 pub fn удалить(имя: &str) -> Result<Удаление, String> {
